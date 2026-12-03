@@ -267,8 +267,26 @@ the KGO station file. What maps where lives in `config/eos/kgo.map.json`; edit t
 - Hits: Eos effects become chases on a base look (palette steps, flashes, a six-hue stand-in for rainbow effects).
 - The report (`config/eos/kgo.report.md`, not in git) lists the patch, what was imported, every labelled cue left out,
   and the questions still open. The raw show export is not kept in the repo.
+- Work lights: the map's `workLights` names the work light group (Eos group 69, Work Lights). The Studio holds it at
+  zero in every look except the `work` look, since work lights normally come up only once the broadcast day is over.
+  The looks keep the levels Eos recorded. The report lists every cue that has work lights up, so they can be taken
+  out on the console. The current show has them up in the seven talent base cues: SW 20%, SE 100%, Tungsten North
+  Backstage 20%.
 - Not carried over: dimmer curves, effects running inside a look, and Eos fade profiles (KGOLX crossfades every
   address linearly, including snap parameters).
+
+## Work lights
+
+Work lights default to off in every look. A space with `"workLights": {"group": "work_lights", "inLooks": "off"}`
+holds that group at zero unless one of these brings them up:
+
+- **Work look:** the look up is `work`, or is marked `"workLights": true`. In the layered Studio, the work look adds
+  the work lights over whatever is up, and the next talent base look takes them out again.
+- **WORK LIGHT button:** the work light (panic) is on. It brings the work look up on its own.
+- **Preview:** a look being previewed in Edit that has `"workLights": true`.
+
+The KGO Studio has this set, with the work look labelled "Work lights (end of day)". Stations without a work light
+group (KFSN today) are unchanged.
 
 ## Live feed for KGO 3D and other visualizers
 
@@ -284,9 +302,20 @@ Messages from the controller (JSON text frames):
 - `state` when anything changes (looks, on air, trims, sensor, shutoff timers): the same object `/api/state` returns.
 - `event` for each log entry (fires, refusals, overrides, saves, rollbacks).
 
-Messages you can send: `{type: "hello", client: "KGO 3D"}` (names you in the panel's health line),
-`{type: "subscribe", universes: true}` (adds raw DMX per universe to every `levels` message, base64, with its sACN
-priority), `{type: "ping"}`.
+Messages you can send:
+
+- `{type: "hello", client: "KGO 3D"}` names you in the panel's health line.
+- `{type: "subscribe", universes: true}` adds raw DMX per universe to every `levels` message (base64, with its sACN
+  priority).
+- `{type: "subscribe", patch: true}` sends each space's patch once: fixtures, fixture types, groups, the work light
+  group, and the looks. It also turns universes on. `public/lx-fixtures.js` then decodes every fixture's intensity
+  and colour by Eos channel.
+- `{type: "render", space, look}` answers with `{type: "render", space, look, label, universes}`. That is the look's
+  levels on their own, rendered without firing it, so nothing changes in the studio. KGO 3D's look preview uses it.
+- `{type: "ping"}`.
+
+The feed sends whole universes when they change, up to 20 times a second while anything fades and once a second
+otherwise. It doesn't send deltas: four universes come to about 3 KB a message.
 
 A minimal client:
 
@@ -303,6 +332,17 @@ ws.onmessage = e => {
 ```
 
 ### KGO 3D lighting link
+
+The Studios viewer has a live link of its own: kgo3D draft PR 6 (`feat/lighting-link-live`), in the viewer's
+Lighting tab.
+
+- **Fixtures:** they match by Eos channel, so 108 of the model's 112 Studio 1 fixtures follow the controller.
+- **LED set colour:** it lights the set pieces, with 19 channels placed and 27 on pieces the model doesn't have yet.
+- **Green screen lamps:** they follow the Green Screen groups.
+- **Work lights:** they sit 20 ft above the grid and cast the grid's shadow. They follow the work light channels.
+- **Preview:** any look can be previewed there without firing it.
+
+The drop-in below came first and still works for the roof deck viewer.
 
 `public/kgo3d-lighting-link.js` is a drop-in for the KGO 3D site, written to its add-on pattern (load it after a
 viewer's script, like `lib/control-room.js`). Nothing in the KGO 3D repo has been changed. To try it, copy the file

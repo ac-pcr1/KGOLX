@@ -151,7 +151,19 @@ hub = new WsHub({
     if (msg.type === 'subscribe') {
       if ('universes' in msg) c.opts.universes = !!msg.universes;
       if ('events' in msg) c.opts.events = !!msg.events;
+      // patch: true sends each space's patch (fixtures, fixture types, groups) once, so a visualizer can read every
+      // fixture's intensity and colour out of the universes (public/lx-fixtures.js decodes it). It turns universes on.
+      if (msg.patch) {
+        c.opts.universes = true;
+        hub.send(c, { type: 'patch', station: stationId, spaces: Object.fromEntries([...engine.spaces.keys()].map(id => [id, spacePatch(id)]).filter(([, p]) => p.fixtures.length)) });
+      }
       hub.send(c, levelsMsg(true, c.opts.universes));
+    } else if (msg.type === 'render') {
+      // A look's levels without firing it: the 3D model previews a look this way, and nothing reaches the studio.
+      try {
+        const u = engine.renderLook(String(msg.space || ''), String(msg.look || ''));
+        hub.send(c, { type: 'render', station: stationId, space: msg.space, look: msg.look, label: engine.lookDef(msg.space, msg.look)?.label || msg.look, universes: Object.fromEntries(Object.entries(u).map(([k, a]) => [k, { data: Buffer.from(a).toString('base64') }])) });
+      } catch (e) { hub.send(c, { type: 'render', space: msg.space, look: msg.look, error: e.message }); }
     } else if (msg.type === 'ping') hub.send(c, { type: 'pong', t: Date.now() });
     else if (msg.type === 'hello') { c.name = String(msg.client || '').slice(0, 40); engine.log('ws-client', { client: c.name, addr: c.addr }); }
   },
@@ -165,7 +177,7 @@ function hello() {
 }
 function spacePatch(id) {
   const S = engine.space(id);
-  return { id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {} };
+  return { id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, workLights: S.cfg.workLights?.group || null, looks: Object.keys(engine.looks[id] || {}).map(n => ({ name: n, label: engine.lookDef(id, n)?.label || n, layer: engine.lookDef(id, n)?.layer || null })) };
 }
 let levelSeq = 0;
 function levelsMsg(full, withUniverses) {

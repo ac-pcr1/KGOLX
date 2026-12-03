@@ -174,3 +174,51 @@ fn stack_and_preview_travel_in_the_snapshot() {
     assert_eq!(b.ch(1, 5), v(100.0));
     assert_eq!(b.ch(1, 1), v(80.0));
 }
+
+// ---- work lights default to off (test/worklights.test.js) ----
+fn kgo() -> Value {
+    let p = format!("{}/../config/stations/kgo.json", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+}
+fn wl(t: &T) -> Vec<u8> { [17, 33, 330].iter().map(|c| t.ch(1, *c)).collect() }
+
+#[test]
+fn kgo_studio_holds_work_lights_off_in_looks_whose_eos_cue_has_them_up() {
+    let cfg = kgo();
+    let main = cfg["spaces"].as_array().unwrap().iter().find(|s| s["id"] == "main").unwrap().clone();
+    assert_eq!(main["workLights"], json!({"group": "work_lights", "inLooks": "off"}));
+    assert!(main["looks"]["am"]["channels"]["1/33"].as_f64().unwrap() > 0.0);
+    let mut t = T::with(cfg);
+    t.e.fire("main", "am", &o(), None).unwrap();
+    t.adv(20000.0);
+    assert_eq!(wl(&t), vec![0, 0, 0]);
+    assert_eq!(t.e.group_levels()["main"]["groups"]["work_lights"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn work_look_adds_work_lights_and_the_next_base_look_takes_them_out() {
+    let mut t = T::with(kgo());
+    t.e.fire("main", "night", &o(), None).unwrap();
+    t.adv(20000.0);
+    let before: Vec<u8> = (1..=512).map(|c| t.ch(2, c)).collect();
+    t.e.fire("main", "work", &o(), None).unwrap();
+    t.adv(1000.0);
+    assert_eq!(wl(&t), vec![255, 255, 255]);
+    assert_eq!((1..=512).map(|c| t.ch(2, c)).collect::<Vec<u8>>(), before);
+    t.e.fire("main", "am", &o(), None).unwrap();
+    t.adv(20000.0);
+    assert_eq!(wl(&t), vec![0, 0, 0]);
+}
+
+#[test]
+fn work_light_button_brings_work_lights_up_and_release_takes_them_off() {
+    let mut t = T::with(kgo());
+    t.e.fire("main", "midday", &o(), None).unwrap();
+    t.adv(20000.0);
+    t.e.panic("main", &o()).unwrap();
+    t.adv(1000.0);
+    assert_eq!(wl(&t), vec![255, 255, 255]);
+    t.e.release("main", &o()).unwrap();
+    t.adv(20000.0);
+    assert_eq!(wl(&t), vec![0, 0, 0]);
+}

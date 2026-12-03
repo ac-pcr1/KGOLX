@@ -365,6 +365,42 @@ impl Engine {
         out
     }
     fn compute_target(&self, id: &str) -> Frames {
+        let mut out = self.compute_target_raw(id);
+        if let Some(g) = self.work_lights_held(&self.spaces[id]) {
+            for c in &g.ch { if let Some(u) = out.get_mut(&g.u) { u[*c as usize - 1] = 0.0; } }
+        }
+        out
+    }
+    /// Work lights default to off in every look: a space with workLights {group, inLooks "off"} holds that
+    /// group at zero unless the work light (panic) is on, or the look up (or previewed) is the work look or
+    /// is marked workLights. Recorded levels stay as they are.
+    fn work_lights_held<'a>(&self, s: &'a Space) -> Option<&'a Group> {
+        let w = s.cfg.work_lights.as_ref()?;
+        if w.in_looks.as_deref().unwrap_or("off") != "off" || s.panic { return None; }
+        let g = s.groups.get(&w.group)?;
+        if let Some(p) = &s.preview { return if p.work_lights == Some(true) { None } else { Some(g) }; }
+        let wants = |n: &str| n == "work" || self.live_def(s, n).and_then(|d| d.work_lights) == Some(true);
+        let up = if s.cfg.ltp { s.stack.iter().any(|n| wants(n)) } else { s.look.as_deref().map(wants).unwrap_or(false) };
+        if up { None } else { Some(g) }
+    }
+    /// A look's levels as DMX, rendered on its own without touching output (the 3D model's look preview).
+    /// A layered (ltp) look brings its "then" looks with it, as firing it would; work lights follow the hold.
+    pub fn render_look(&self, id: &str, name: &str) -> Result<BTreeMap<u16, Vec<u8>>, String> {
+        let s = self.spaces.get(id).ok_or_else(|| format!("Unknown space: {id}"))?;
+        let def = self.look_def(id, name).ok_or_else(|| format!("Unknown look: {name}"))?;
+        let mut out = self.render(s, None, true);
+        let mut names = vec![name.to_string()];
+        if s.cfg.ltp { names.extend(def.then.clone().unwrap_or_default()); }
+        for n in &names { if let Some(d) = self.look_def(id, n) { self.apply_def(s, d, &mut out, true, true); } }
+        if let Some(w) = &s.cfg.work_lights {
+            let wants = names.iter().any(|n| n == "work" || self.look_def(id, n).and_then(|d| d.work_lights) == Some(true));
+            if w.in_looks.as_deref().unwrap_or("off") == "off" && !wants {
+                if let Some(g) = s.groups.get(&w.group) { for c in &g.ch { if let Some(u) = out.get_mut(&g.u) { u[*c as usize - 1] = 0.0; } } }
+            }
+        }
+        Ok(out.into_iter().map(|(u, a)| (u, a.iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect())).collect())
+    }
+    fn compute_target_raw(&self, id: &str) -> Frames {
         let s = &self.spaces[id];
         if s.panic {
             let w = self.look_def(id, "work").cloned().unwrap_or_default();
@@ -703,6 +739,7 @@ impl Engine {
             layer: def.layer.clone().or(prev.as_ref().and_then(|p| p.layer.clone())),
             base: def.base.or(prev.as_ref().and_then(|p| p.base)),
             then: def.then.clone().or(prev.as_ref().and_then(|p| p.then.clone())),
+            work_lights: def.work_lights.or(prev.as_ref().and_then(|p| p.work_lights)),
         };
         let rec = self.looks.get_mut(id).unwrap().entry(name.to_string()).or_insert(LookRec { current: 0, versions: vec![] });
         let v = rec.versions.last().map(|x| x.v).unwrap_or(0) + 1;
@@ -985,7 +1022,7 @@ impl Engine {
                 let tot: f64 = grp.ch.iter().map(|c| s.cur[&grp.u][*c as usize - 1] as f64).sum();
                 let pct = if grp.ch.is_empty() { 0.0 } else { round1(tot / grp.ch.len() as f64 / 2.55) };
                 groups.insert(g.clone(), num(pct));
-                if Some(g.as_str()) != cct_group && g != "work" { sum += pct; n += 1.0; }
+                if Some(g.as_str()) != cct_group && g != "work" && Some(g.as_str()) != s.cfg.work_lights.as_ref().map(|w| w.group.as_str()) { sum += pct; n += 1.0; }
             }
             out.insert(s.id.clone(), json!({"master": num(if n > 0.0 { round1(sum / n) } else { 0.0 }), "groups": groups, "cct": s.cct.map(num), "work": s.panic}));
         }

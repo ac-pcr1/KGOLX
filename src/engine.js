@@ -200,6 +200,38 @@ export class Engine {
   }
 
   _computeTarget(S) {
+    const out = this._computeTargetRaw(S);
+    const grp = this._workLightsHeld(S);
+    if (grp) for (const c of grp.ch) if (out[grp.u]) out[grp.u][c - 1] = 0;
+    return out;
+  }
+  // Work lights default to off in every look (they normally come up only once the broadcast day is over).
+  // A space with workLights: {group, inLooks: 'off'} holds that group at zero unless the work light (panic)
+  // is on, or the look up (or being previewed) is the work look or is marked workLights: true. The looks'
+  // recorded levels are left as they are; the importer report flags the Eos cues that had them up.
+  _workLightsHeld(S) {
+    const w = S.cfg.workLights;
+    if (!w || w.inLooks !== 'off' || S.panic) return null;
+    const grp = S.groups[w.group];
+    if (!grp) return null;
+    const wants = n => n === 'work' || !!this._liveDef(S, n)?.workLights;
+    if (S.preview) return S.preview.workLights ? null : grp;
+    const names = S.cfg.ltp ? S.stack : [S.look];
+    return names.some(n => n && wants(n)) ? null : grp;
+  }
+  // A look's levels as DMX, rendered on its own without touching output: the 3D model previews looks this way.
+  // A layered (ltp) look brings the looks it names in "then" with it, as firing it would; work lights follow the hold.
+  renderLook(spaceId, name) {
+    const S = this.space(spaceId), def = this.lookDef(S.id, name);
+    if (!def) throw new Error(`Unknown look: ${name}`);
+    const out = this._render(S, null);
+    const names = [name, ...(S.cfg.ltp ? def.then || [] : [])];
+    for (const n of names) { const d = this.lookDef(S.id, n); if (d) this._applyDef(S, d, out); }
+    const w = S.cfg.workLights, grp = w && w.inLooks === 'off' ? S.groups[w.group] : null;
+    if (grp && !names.some(n => n === 'work' || this.lookDef(S.id, n)?.workLights)) for (const c of grp.ch) out[grp.u][c - 1] = 0;
+    return Object.fromEntries(Object.entries(out).map(([u, a]) => [u, Uint8Array.from(a, Math.round)]));
+  }
+  _computeTargetRaw(S) {
     if (S.panic) return this._render(S, this.lookDef(S.id, 'work') || { groups: {} }, { mods: false });
     if (S.chase) {
       // A chase step sits on top of the look that was up before: groups the step names are replaced,
@@ -497,7 +529,7 @@ export class Engine {
     const prev = rec.current ? this.lookDef(spaceId, name) : null;
     const was = rec.current;
     const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
-    for (const k of ['layer', 'base', 'then']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
+    for (const k of ['layer', 'base', 'then', 'workLights']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
     rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
     rec.current = v;
     this._updateLooksTag();
@@ -668,7 +700,7 @@ export class Engine {
         for (const c of grp.ch) s += S.cur[grp.u][c - 1];
         const pct = grp.ch.length ? round1(s / grp.ch.length / 2.55) : 0;
         groups[g] = pct;
-        if (g !== (S.cfg.cct?.group) && g !== 'work') { sum += pct; n++; }
+        if (g !== (S.cfg.cct?.group) && g !== 'work' && g !== S.cfg.workLights?.group) { sum += pct; n++; }
       }
       out[S.id] = { master: n ? round1(sum / n) : 0, groups, cct: S.cct, work: S.panic };
     }

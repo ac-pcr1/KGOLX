@@ -13650,6 +13650,15 @@
           "fade": 5,
           "base": true,
           "groups": {}
+        },
+        "work": {
+          "label": "Work lights (end of day)",
+          "fade": 0,
+          "layer": "work",
+          "workLights": true,
+          "groups": {
+            "work_lights": 100
+          }
         }
       },
       "chases": {
@@ -23079,7 +23088,11 @@
           1,
           512
         ]
-      ]
+      ],
+      "workLights": {
+        "group": "work_lights",
+        "inLooks": "off"
+      }
     },
     {
       "id": "greenscreen",

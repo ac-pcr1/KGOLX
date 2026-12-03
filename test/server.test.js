@@ -56,6 +56,51 @@ test('RossTalk over TCP fires a look and the WebSocket feed shows it', async () 
   ws.close();
 });
 
+test('KGO 3D link: subscribe with patch: true, then every fixture decodes from the universes by Eos channel', async () => {
+  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.KGOLXFixtures; })();
+  const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
+  const msgs = [];
+  ws.onmessage = e => msgs.push(JSON.parse(e.data));
+  await new Promise(r => (ws.onopen = r));
+  ws.send(JSON.stringify({ type: 'subscribe', patch: true }));
+  await post('/api/spaces/main/fire', { look: 'atg', override: true, by: 'test' });
+  await sleep(3500);
+  const patch = msgs.find(m => m.type === 'patch');
+  assert.ok(patch && patch.spaces.main.fixtures.length > 100, 'patch message with the Studio fixtures');
+  const lv = msgs.filter(m => m.type === 'levels' && m.universes).at(-1);
+  assert.ok(lv, 'levels carry the universes');
+  const lx = LXF.create(patch);
+  const st = lx.decode(lv.universes);
+  assert.equal(typeof st.main['101'].intens, 'number');
+  assert.ok(Object.values(st.main).some(o => o.intens > 0), 'the fired look lights fixtures');
+  ws.close();
+});
+
+test('KGO 3D look preview: render sends a look\'s levels without touching output, work lights held off', async () => {
+  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.KGOLXFixtures; })();
+  const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
+  const msgs = [];
+  ws.onmessage = e => msgs.push(JSON.parse(e.data));
+  await new Promise(r => (ws.onopen = r));
+  ws.send(JSON.stringify({ type: 'subscribe', patch: true }));
+  await sleep(300);
+  const before = (await get('/api/state')).spaces.find(x => x.id === 'main').look;
+  ws.send(JSON.stringify({ type: 'render', space: 'main', look: 'am' }));
+  ws.send(JSON.stringify({ type: 'render', space: 'main', look: 'nope' }));
+  await sleep(400);
+  const patch = msgs.find(m => m.type === 'patch');
+  assert.equal(patch.spaces.main.workLights, 'work_lights');
+  assert.ok(patch.spaces.main.looks.some(l => l.name === 'work'), 'the patch lists the looks to preview');
+  const r = msgs.find(m => m.type === 'render' && m.look === 'am');
+  assert.ok(r && r.universes, 'render reply with universes');
+  const st = LXF.create(patch).decode(r.universes).main;
+  assert.ok(Object.values(st).some(o => o.intens > 0), 'the previewed look lights fixtures');
+  for (const ch of ['3016', '3032', '3329']) assert.equal(st[ch]?.intens ?? 0, 0, `work light ${ch} held off`);
+  assert.ok(msgs.find(m => m.type === 'render' && m.look === 'nope')?.error, 'unknown look answers with an error');
+  assert.equal((await get('/api/state')).spaces.find(x => x.id === 'main').look, before, 'output untouched');
+  ws.close();
+});
+
 test('UDP closure and Companion GET', async () => {
   const s = dgram.createSocket('udp4');
   await new Promise(r => s.send('CLOSE 3', CL, '127.0.0.1', r));

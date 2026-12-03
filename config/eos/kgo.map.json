@@ -175,6 +175,16 @@
       "fade": 5,
       "base": true,
       "why": "Macro 2003 Go to Cue Out"
+    },
+    "work": {
+      "label": "Work lights (end of day)",
+      "fade": 0,
+      "layer": "work",
+      "workLights": true,
+      "groups": {
+        "work_lights": 100
+      },
+      "why": "End of the broadcast day: adds the work lights over whatever is up; the next talent base look clears them. The WORK LIGHT button brings up this look alone."
     }
   },
   "hits": {
@@ -306,5 +316,10 @@
   "sections": {
     "dayparts": "TALENT",
     "specials": "SCENIC"
+  },
+  "workLights": {
+    "_about": "Work lights normally come up only once the broadcast day is over (AC, Dec 3). KGOLX holds this group at zero in every look but the work look; the report lists Eos cues that have them up, and their recorded levels are kept.",
+    "group": "work_lights",
+    "inLooks": "off"
   }
 }

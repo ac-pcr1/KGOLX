@@ -367,6 +367,14 @@ impl Server {
     }
 
     // ---------- feed messages ----------
+    fn space_patch(&self, c: &Core, id: &str) -> Option<Value> {
+        let sp = c.e.spaces.get(id)?;
+        let raw = self.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(id))).cloned().unwrap_or(json!({}));
+        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
+        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()), "layer": d.and_then(|d| d.layer.clone())}) }).collect()).unwrap_or_default();
+        Some(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({})),
+            "workLights": sp.cfg.work_lights.as_ref().map(|w| w.group.clone()), "looks": looks}))
+    }
     fn hello(&self, c: &Core) -> Value {
         let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
             let id = s["id"].as_str().unwrap_or("");
@@ -512,9 +520,35 @@ impl Server {
                     me.hub.set_opts(id, |o| {
                         if let Some(v) = msg.get("universes") { o.universes = truthy(v); }
                         if let Some(v) = msg.get("events") { o.events = truthy(v); }
+                        // patch: true sends each space's patch once and turns universes on (see public/lx-fixtures.js)
+                        if msg.get("patch").map(truthy).unwrap_or(false) { o.universes = true; }
                     });
+                    if msg.get("patch").map(truthy).unwrap_or(false) {
+                        let m = {
+                            let c = lock(&me.core);
+                            let ids: Vec<String> = c.e.spaces.keys().cloned().collect();
+                            let spaces: Map<String, Value> = ids.iter().filter_map(|id| me.space_patch(&c, id).map(|p| (id.clone(), p)))
+                                .filter(|(_, p)| p["fixtures"].as_array().map(|a| !a.is_empty()).unwrap_or(false)).collect();
+                            json!({"type": "patch", "station": c.e.station.0, "spaces": spaces})
+                        };
+                        me.hub.send(id, &m);
+                    }
                     let wu = me.hub.opts(id).map(|o| o.universes).unwrap_or(false);
                     let m = { let c = lock(&me.core); me.levels(&c, wu) };
+                    me.hub.send(id, &m);
+                }
+                Some("render") => {
+                    // A look's levels without firing it: the 3D model previews a look this way, and nothing reaches the studio.
+                    let (sp, lk) = (msg["space"].as_str().unwrap_or("").to_string(), msg["look"].as_str().unwrap_or("").to_string());
+                    let m = {
+                        let c = lock(&me.core);
+                        match c.e.render_look(&sp, &lk) {
+                            Ok(u) => json!({"type": "render", "station": me.station_id, "space": sp, "look": lk,
+                                "label": c.e.look_def(&sp, &lk).and_then(|d| d.label.clone()).unwrap_or_else(|| lk.clone()),
+                                "universes": u.iter().map(|(k, a)| (k.to_string(), json!({"data": b64_encode(a)}))).collect::<Map<String, Value>>()}),
+                            Err(e) => json!({"type": "render", "space": sp, "look": lk, "error": e}),
+                        }
+                    };
                     me.hub.send(id, &m);
                 }
                 Some("ping") => me.hub.send(id, &json!({"type": "pong", "t": num(now_ms().floor())})),
@@ -614,10 +648,7 @@ impl Server {
             ("GET", ["looks", sp, lk]) => { let c = lock(&self.core); ok(c.e.look_def(sp, lk).map(|d| serde_json::to_value(d).unwrap()).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["spaces", id, "patch"]) => {
                 let c = lock(&self.core);
-                let Some(sp) = c.e.spaces.get(*id) else { return Some(Err(format!("Unknown space: {}", id))) };
-                let raw = self.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(id))).cloned().unwrap_or(json!({}));
-                let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
-                ok(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({}))}))
+                match self.space_patch(&c, id) { Some(p) => ok(p), None => return Some(Err(format!("Unknown space: {}", id))) }
             }
             ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }

@@ -77,9 +77,20 @@ pub struct SpaceCfg {
     pub ltp: bool,
     #[serde(default)]
     pub sections: Option<Value>,
+    /// Work lights held at zero in every look but the work look (inLooks "off").
+    #[serde(default)]
+    pub work_lights: Option<WorkLightsCfg>,
     /// May hold notes ("_about"); only objects with steps are chases.
     #[serde(default)]
     pub chases: IndexMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkLightsCfg {
+    pub group: String,
+    #[serde(default)]
+    pub in_looks: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,6 +123,9 @@ pub struct LookDef {
     pub base: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<Vec<String>>,
+    /// The work look: keeps the work lights up where the space holds them off in looks.
+    #[serde(default, rename = "workLights", skip_serializing_if = "Option::is_none")]
+    pub work_lights: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
