@@ -1,6 +1,7 @@
 // KGOLX panel v2: shared shell for every Studio design.
-// Studio playback is the main page (it goes into the control rooms). Secondary spaces, Edit Levels,
-// sACN, Setup and Log sit behind the nav. A design file sets LX.studio = (root, lx) => {...}.
+// The Studio control page is the main page (it goes into the control rooms), with a view switch:
+// TILES (default), RUNDOWN, STREAM DECK, all over the same live state; each panel remembers its view.
+// B studios, Edit Levels, sACN, Setup and Log sit behind the nav. A view file sets LX.designs.<id> = (root, lx) => {...}.
 // Talks to the controller over HTTP + WebSocket, or to window.LX_BACKEND in the demo build.
 (() => {
   const $ = (s, el = document) => el.querySelector(s);
@@ -44,7 +45,9 @@
   const lx = {
     $, h, backend, store,
     state: null, levels: {}, health: {}, connected: true, events: [],
-    page: store.get('lx2.page') || 'studio',
+    page: document.body?.dataset.start || store.get('lx2.page') || 'studio',
+    view: document.body?.dataset.view || store.get('lx2.view') || 'touch',
+    designs: {},
     get studio() { return lx.state?.spaces.find(s => s.id === 'main') || lx.state?.spaces[0]; },
     space: id => lx.state?.spaces.find(s => s.id === id),
     label(S, name) { return S?.looks.find(l => l.name === name)?.label || name; },
@@ -91,7 +94,7 @@
   lx.blackout = async space => { if (await lx.confirm(`${lx.space(space)?.name || space}: BLACKOUT?`, 'BLACKOUT')) lx.fire(space, 'off'); };
 
   // ---------- shell ----------
-  const NAV = [['studio', 'STUDIO'], ['spaces', 'SPACES'], ['edit', 'EDIT'], ['sacn', 'sACN'], ['setup', 'SETUP'], ['log', 'LOG']];
+  const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['sacn', 'sACN'], ['setup', 'SETUP'], ['log', 'LOG']];
   let built = false;
   function build() {
     const title = lx.state?.panel?.title || lx.state?.controller || 'KGOLX';
@@ -105,7 +108,7 @@
       h('div', { id: 'page' }));
     built = true;
   }
-  function go(id) { if (lx.page === 'edit' && id !== 'edit') pages.edit.leave?.(); lx.page = id; store.set('lx2.page', id); const r = $('#page'); if (r) { delete r.dataset.u; delete r.dataset.p; } render(true); }
+  function go(id) { if (lx.page === 'edit' && id !== 'edit') pages.edit.leave?.(); lx.page = id; store.set('lx2.page', id); const r = $('#page'); if (r) { delete r.dataset.u; delete r.dataset.p; delete r.dataset.v; } render(true); }
   lx.go = go;
   function renderStat() {
     const el = $('#stat'); if (!el) return;
@@ -139,6 +142,10 @@
 
   // Studio header shared by every design: status, stack readout, fade, preview, hit, ON AIR.
   lx.isLive = (S, name) => S.stack?.length ? S.stack.includes(name) : S.look === name;
+  const VIEWS = [['touch', 'TILES'], ['rundown', 'RUNDOWN'], ['deck', 'STREAM DECK']];
+  lx.setView = id => { lx.view = id; store.set('lx2.view', id); go('studio'); };
+  lx.viewSwitch = () => h('div', { class: 'seg vw' }, h('span', { class: 'mut' }, 'VIEW'),
+    VIEWS.filter(([id]) => lx.designs[id]).map(([id, l]) => h('button', { class: lx.view === id ? 'sel' : '', onclick: () => lx.setView(id) }, l)));
   lx.studioBar = (S, opts = {}) => h('div', { class: 'sbar' + (S.onAir ? ' air' : '') },
     h('div', { class: 'sname' }, (S.name || 'STUDIO').toUpperCase()),
     h('span', { class: 'tag' }, 'BROADCAST DAY · NO AUTO-RESET'),
@@ -147,6 +154,7 @@
     h('div', { class: 'stack' }, h('span', { class: 'mut' }, 'LIVE '), S.look && S.look !== 'off' ? (S.lookLabel || lx.label(S, S.look)) : 'BLACKOUT'),
     h('div', { class: 'bar fade' }, h('i', { style: { width: `${Math.round((S.fadeProgress ?? 1) * 100)}%` } })),
     S.chase ? h('button', { onclick: () => lx.stopHit(S.id) }, 'STOP FX') : null,
+    lx.viewSwitch(),
     opts.noAir ? null : h('button', { class: 'airbtn' + (S.onAir ? ' on' : ''), onclick: () => lx.onAir(S.id, !S.onAir) }, S.onAir ? 'ON AIR · LOCKED' : 'ON AIR'));
   lx.hitLabel = (S, n) => S.hits?.find(x => x.name === n)?.label || n;
   // Look definitions (for "then" links): fetched once per look.
@@ -159,15 +167,17 @@
 
   // ---------- STUDIO (design supplies it) ----------
   lx.addPage('studio', 'STUDIO', (root) => {
-    if (!lx.studioDesign) { root.replaceChildren(h('div', { class: 'pad dim' }, 'NO DESIGN LOADED')); return; }
-    lx.studioDesign(root, lx);
+    const v = lx.designs[lx.view] ? lx.view : VIEWS.map(([id]) => id).find(id => lx.designs[id]);
+    if (!v) { root.replaceChildren(h('div', { class: 'pad dim' }, 'NO VIEW LOADED')); return; }
+    if (root.dataset.v !== v) { root.dataset.v = v; root.replaceChildren(); }
+    lx.designs[v](root, lx);
   }, { onLevels: () => lx.studioLevels?.() });
 
   // ---------- SPACES: every non-studio space on one page ----------
   lx.addPage('spaces', 'SPACES', (root) => {
     const list = lx.state.spaces.filter(s => s.id !== lx.studio.id);
     root.replaceChildren(h('div', { class: 'pad' },
-      h('div', { class: 'hd' }, 'SECONDARY SPACES', h('span', { class: 'r' }, 'AUTO-RESET WHEN IDLE')),
+      h('div', { class: 'hd' }, 'B STUDIOS', h('span', { class: 'r' }, 'AUTO-RESET WHEN IDLE')),
       h('div', { class: 'spaces' }, list.map(S => {
         const off = !S.look || S.look === 'off';
         const so = S.shutoff;
@@ -247,10 +257,172 @@
       return false;
     });
   }
+  // ---------- Edit Levels group layouts (A faders, B rows, C grid, plus the first sliders) ----------
+  // Groups are shown by area: TALENT, SET, FIXTURE TYPES, HOUSE, OTHER. A group's "area" in the station file wins;
+  // otherwise it is guessed from its name. Eos groups split across universes ("... (universe 2)") show as one control.
+  const LAYOUTS = [['faders', 'A FADERS'], ['rows', 'B ROWS'], ['grid', 'C GRID'], ['sliders', 'SLIDERS']];
+  lx.editLayout = document.body?.dataset.edit || store.get('lx2.editLayout') || 'faders';
+  const AREAS = [['house', /practical|work|house/i], ['talent', /(^|_|\s)ad(_|\s|$)|chair|talent|key|fill|back(?!ing)|boost|traffic|lamp/i],
+    ['set', /set|led|chroma|cyc|backing|bg|spill|tape|rgb|scenic/i], ['types', /(^|\s)all_|400|quantum|lustr|maverick|astra|48s|fixture/i]];
+  const AREA_LABEL = { talent: 'TALENT', set: 'SET', types: 'FIXTURE TYPES', house: 'HOUSE', other: 'OTHER' };
+  const AREA_ORDER = ['talent', 'set', 'types', 'house', 'other'];
+  function modelsByGroup() {
+    if (ed.patch._models) return ed.patch._models;
+    const at = {};
+    for (const f of ed.patch.fixtures || []) { const t = ed.patch.fixtureTypes?.[f[1]]; if (!t) continue; for (let i = 0; i < (t.footprint || 1); i++) at[`${f[2]}/${f[3] + i}`] = String(t.model || f[1]).replace(/_/g, ' '); }
+    const out = {};
+    for (const g of Object.keys(ed.patch.groups || {})) out[g] = [...new Set(groupAddrs(g).map(k => at[k]).filter(Boolean))];
+    return (ed.patch._models = out);
+  }
+  function entries(groups) {
+    const M = modelsByGroup(), map = new Map();
+    for (const g of groups) {
+      const d = ed.patch.groups[g], label = d.label || g, norm = label.replace(/\s*\(universe \d+\)\s*$/i, '');
+      const key = norm !== label ? `u:${norm}` : g;
+      let e = map.get(key);
+      if (!e) { e = { key, label: norm, ids: [], us: new Set(), n: 0, models: new Set() }; map.set(key, e); }
+      e.ids.push(g); if (d.u != null) e.us.add(d.u); e.n += groupAddrs(g).length; (M[g] || []).forEach(m => e.models.add(m));
+    }
+    for (const e of map.values()) {
+      const d = ed.patch.groups[e.ids[0]];
+      e.area = d.area || (AREAS.find(([, re]) => re.test(`${e.ids[0]} ${e.label}`)) || ['other'])[0];
+      e.meta = [[...e.us].map(u => `U${u}`).join('+'), `${e.n} CH`, [...e.models].slice(0, 2).join(', ') + (e.models.size > 2 ? ` +${e.models.size - 2}` : '')].filter(Boolean).join(' · ');
+    }
+    const list = [...map.values()].sort((a, b) => AREA_ORDER.indexOf(a.area) - AREA_ORDER.indexOf(b.area));
+    list.forEach((e, i) => (e.num = i + 1));
+    return list;
+  }
+  const byArea = list => AREA_ORDER.map(a => [a, list.filter(e => e.area === a)]).filter(([, l]) => l.length);
+  const eLevel = e => Math.round(e.ids.reduce((s, g) => s + groupLevel(g), 0) / e.ids.length);
+  const eSet = (e, v) => { for (const g of e.ids) setGroup(g, v); };
+  const eSel = e => e.ids.includes(ed.group);
+  const pick = e => { ed.group = eSel(e) ? null : e.ids[0]; schedule(); };
+  const clamp100 = v => Math.max(0, Math.min(100, Math.round(Number(v) || 0)));
+  // While a fader or level bar is held, the page is not redrawn under the finger.
+  document.addEventListener('pointerup', () => { if (ed.drag) { ed.drag = false; schedule(); } });
+  document.addEventListener('pointercancel', () => { if (ed.drag) { ed.drag = false; schedule(); } });
+  const held = { onpointerdown: () => { ed.drag = true; } };
+
+  const layouts = {
+    // The first version: one long slider per group.
+    sliders: list => list.map(e => {
+      const v = eLevel(e);
+      return h('div', { class: 'gsl' + (eSel(e) ? ' sel' : '') },
+        h('label', { title: e.ids.join(', '), onclick: () => pick(e) }, e.label),
+        h('input', { type: 'range', min: 0, max: 100, value: v, ...held, oninput: ev => { eSet(e, ev.target.value); ev.target.nextSibling.value = ev.target.value; } }),
+        h('input', { type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, ev.target.value); schedule(); } }));
+    }),
+    // A: compact console faders in banks by area, like a desk's fader wing.
+    faders: list => h('div', { class: 'efd' }, byArea(list).map(([a, l]) => h('div', { class: 'bank' },
+      h('div', { class: 'hd' }, AREA_LABEL[a], h('span', { class: 'r' }, `${l.length}`)),
+      h('div', { class: 'strip' }, l.map(e => {
+        const v = eLevel(e);
+        const num = h('input', { class: 'val', type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
+        return h('div', { class: 'fd' + (eSel(e) ? ' sel' : '') + (v > 0 ? ' up' : '') },
+          num,
+          h('input', { class: 'v', type: 'range', min: 0, max: 100, value: v, 'aria-label': e.label, ...held, oninput: ev => { eSet(e, ev.target.value); num.value = ev.target.value; } }),
+          h('button', { class: 'nm', title: `${e.label}\n${e.meta}`, onclick: () => pick(e) }, e.label));
+      }))))),
+    // B: numbered rows with a level bar, nudge keys and an Eos-style command line ("3 @ 50", "1 thru 4 @ full", "keys @ +10").
+    rows: list => {
+      const cl = h('input', { class: 'cl', placeholder: '3 @ 50 · 1 thru 4 @ FULL · KEYS @ +10', onkeydown: ev => { if (ev.key === 'Enter') { command(cl.value, list) && (cl.value = ''); } } });
+      return h('div', { class: 'erw' },
+        h('div', { class: 'cmd' }, h('span', { class: 'mut' }, 'CMD'), cl, h('button', { onclick: () => command(cl.value, list) && (cl.value = '') }, 'ENTER')),
+        byArea(list).map(([a, l]) => h('div', { class: 'blk' }, h('div', { class: 'hd' }, AREA_LABEL[a]),
+          l.map(e => {
+            const v = eLevel(e);
+            const fill = h('i', { style: { width: `${v}%` } }), val = h('input', { type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
+            const setX = ev => { const r = ev.currentTarget.getBoundingClientRect(); const nv = clamp100((ev.clientX - r.left) / (r.width || 1) * 100); fill.style.width = `${nv}%`; val.value = nv; eSet(e, nv); };
+            const nudge = d => { eSet(e, clamp100(eLevel(e) + d)); schedule(); };
+            return h('div', { class: 'rw' + (eSel(e) ? ' sel' : '') },
+              h('span', { class: 'no' }, String(e.num)),
+              h('button', { class: 'nm', title: e.ids.join(', '), onclick: () => pick(e) }, e.label),
+              h('div', { class: 'lvl', onpointerdown: ev => { ed.drag = true; ev.currentTarget.setPointerCapture?.(ev.pointerId); setX(ev); }, onpointermove: ev => { if (ed.drag && ev.buttons) setX(ev); },
+                onwheel: ev => { ev.preventDefault(); nudge((ev.deltaY < 0 ? 1 : -1) * (ev.shiftKey ? 5 : 1)); } }, fill),
+              val,
+              h('div', { class: 'nd' }, h('button', { onclick: () => nudge(-5) }, '−5'), h('button', { onclick: () => nudge(5) }, '+5'),
+                h('button', { onclick: () => { eSet(e, 100); schedule(); } }, 'FL'), h('button', { onclick: () => { eSet(e, 0); schedule(); } }, '0')),
+              h('span', { class: 'mt' }, e.meta));
+          }))));
+    },
+    // C: tiles by area and fixture type; tap to select several, then set them from the keypad or the wheel strip.
+    grid: list => {
+      ed.gsel = new Set([...(ed.gsel || [])].filter(k => list.some(e => e.key === k)));
+      const sel = list.filter(e => ed.gsel.has(e.key));
+      const apply = fn => { for (const e of sel) eSet(e, clamp100(fn(eLevel(e)))); schedule(); };
+      const entry = ed.kp || '';
+      const key = k => h('button', { onclick: () => { ed.kp = (entry + k).replace(/^0+(?=\d)/, '').slice(0, 3); schedule(); } }, k);
+      let wx = null;
+      return h('div', { class: 'egr' },
+        h('div', { class: 'areas' }, byArea(list).map(([a, l]) => h('div', { class: 'col2' }, h('div', { class: 'hd' }, AREA_LABEL[a], h('span', { class: 'r' }, `${l.length}`)),
+          h('div', { class: 'tl' }, l.map(e => {
+            const v = eLevel(e);
+            return h('button', { class: 'gt' + (ed.gsel.has(e.key) ? ' sel' : '') + (v > 0 ? ' up' : ''), title: e.meta,
+              onclick: () => { ed.gsel.has(e.key) ? ed.gsel.delete(e.key) : ed.gsel.add(e.key); ed.group = ed.gsel.has(e.key) ? e.ids[0] : (sel.find(x => x !== e)?.ids[0] || null); schedule(); },
+              onwheel: ev => { ev.preventDefault(); eSet(e, clamp100(v + (ev.deltaY < 0 ? 1 : -1) * (ev.shiftKey ? 5 : 1))); schedule(); } },
+              h('span', { class: 'gl' }, e.label), h('b', {}, `${v}`), h('small', {}, [...e.models][0] || `${e.n} CH`), h('i', { style: { height: `${v}%` } }));
+          }))))),
+        h('div', { class: 'kp panel' },
+          h('div', { class: 'hd' }, `${sel.length} SELECTED`, sel.length ? h('span', { class: 'r' }, `${Math.round(sel.reduce((s, e) => s + eLevel(e), 0) / sel.length)}%`) : null),
+          h('div', { class: 'ent' }, entry ? `@ ${entry}` : '@ _'),
+          h('div', { class: 'pad3' }, ['7', '8', '9', '4', '5', '6', '1', '2', '3'].map(key), h('button', { onclick: () => { ed.kp = ''; schedule(); } }, 'CLR'), key('0'),
+            h('button', { class: 'on', disabled: !sel.length || !entry, onclick: () => { const n = clamp100(entry); ed.kp = ''; apply(() => n); } }, 'ENTER')),
+          h('div', { class: 'pad3' }, h('button', { disabled: !sel.length, onclick: () => apply(() => 100) }, 'FULL'), h('button', { disabled: !sel.length, onclick: () => apply(() => 50) }, '50'), h('button', { disabled: !sel.length, onclick: () => apply(() => 0) }, 'OUT')),
+          h('div', { class: 'pad4' }, [-10, -1, 1, 10].map(d => h('button', { disabled: !sel.length, onclick: () => apply(v => v + d) }, d > 0 ? `+${d}` : `−${-d}`))),
+          h('div', { class: 'whl' + (sel.length ? '' : ' off'), title: 'Drag left or right to trim the selection',
+            onpointerdown: ev => { if (!sel.length) return; ed.drag = true; wx = ev.clientX; ev.currentTarget.setPointerCapture?.(ev.pointerId); },
+            onpointermove: ev => { if (wx == null || !ev.buttons) return; const d = Math.trunc((ev.clientX - wx) / 6); if (d) { wx += d * 6; for (const e of sel) eSet(e, clamp100(eLevel(e) + d)); ev.currentTarget.dataset.v = `${d > 0 ? '+' : ''}${d}`; } },
+            onpointerup: () => { wx = null; } }, 'WHEEL ◀ ▶'),
+          h('div', { class: 'row' }, h('button', { disabled: !sel.length, onclick: () => { ed.gsel.clear(); ed.group = null; schedule(); } }, 'CLEAR SELECTION'),
+            h('button', { onclick: () => { for (const e of list) ed.gsel.add(e.key); schedule(); } }, 'ALL'))));
+    },
+  };
+  // Command line for layout B. Targets: row numbers, "a thru b", or words from a group name; "+" joins targets.
+  function command(text, list) {
+    const m = String(text).trim().match(/^(.+?)\s*(?:@|at)\s*(full|fl|out|[+-]?\d+)$/i);
+    if (!m) { lx.toast('TYPE: TARGET @ LEVEL', true); return false; }
+    const hit = new Set();
+    for (const part of m[1].split(/\s*\+\s*/)) {
+      const r = part.match(/^(\d+)\s*(?:thru|through|-)\s*(\d+)$/i);
+      if (r) { for (let i = Math.min(+r[1], +r[2]); i <= Math.max(+r[1], +r[2]); i++) list.filter(e => e.num === i).forEach(e => hit.add(e)); }
+      else if (/^\d+$/.test(part)) list.filter(e => e.num === +part).forEach(e => hit.add(e));
+      else list.filter(e => e.label.toLowerCase().includes(part.toLowerCase())).forEach(e => hit.add(e));
+    }
+    if (!hit.size) { lx.toast('NO MATCHING GROUP', true); return false; }
+    const w = m[2].toLowerCase();
+    for (const e of hit) eSet(e, w === 'full' || w === 'fl' ? 100 : w === 'out' ? 0 : /^[+-]/.test(w) ? clamp100(eLevel(e) + Number(w)) : clamp100(w));
+    lx.toast(`${hit.size} GROUP${hit.size > 1 ? 'S' : ''} @ ${w.toUpperCase()}`);
+    schedule(); return true;
+  }
+  function groupArea(groups) {
+    if (!groups.length) return h('div', { class: 'dim' }, 'NO GROUPS');
+    const list = entries(groups);
+    return h('div', { class: 'gctl' }, (layouts[lx.editLayout] || layouts.faders)(list));
+  }
+  function layoutSwitch() {
+    return h('div', { class: 'seg' }, h('span', { class: 'mut' }, 'LAYOUT'), LAYOUTS.map(([id, l]) =>
+      h('button', { class: lx.editLayout === id ? 'sel' : '', onclick: () => { lx.editLayout = id; store.set('lx2.editLayout', id); schedule(); } }, l)));
+  }
+  function paramBlock(fx) {
+    return ed.group ? h('div', { class: 'fx', style: { marginTop: '12px' } },
+          h('div', { class: 'hd' }, `PARAMETERS · ${(ed.patch.groups[ed.group].label || ed.group).toUpperCase()}`, h('span', { class: 'r' }, fx.length ? 'DMX 0-255' : 'INTENSITY ONLY')),
+          fx.map(f => {
+            const t = ed.patch.fixtureTypes[f[1]];
+            return h('div', { class: 'f' }, h('div', {}, `${f[0]} ${f[4] || ''}`, h('span', { class: 'mut' }, `  ${t.model} · ${f[2]}/${f[3]}`)),
+              t.params.map(([pn, off, size]) => {
+                const k = `${f[2]}/${f[3] + off - 1}`;
+                const cur = lx.dmx(ed.def.channels[k] ?? 0);
+                return h('div', { class: 'p' }, h('span', {}, pn + (size > 1 ? ' (16b)' : '')),
+                  h('input', { type: 'number', min: 0, max: 255, value: cur, onchange: e => { const d = Math.max(0, Math.min(255, Number(e.target.value) || 0)); ed.def.channels[k] = Math.round(d / 2.55 * 100) / 100; ed.dirty = true; pushPreview(); schedule(); } }),
+                  h('span', { class: 'mut' }, k));
+              }));
+          })) : h('div', { class: 'mut', style: { marginTop: '10px', fontSize: '11px' } }, 'SELECT A GROUP FOR FIXTURE PARAMETERS');
+  }
   lx.addPage('edit', 'EDIT', (root) => {
     if (!ed.space) { ed.space = lx.studio.id; loadPatch(ed.space).then(() => loadLook(lx.studio.look && lx.studio.look !== 'off' ? lx.studio.look : null)).then(schedule); }
     const S = lx.space(ed.space);
     if (!ed.def) { root.replaceChildren(h('div', { class: 'pad dim' }, 'LOADING…')); return; }
+    if (ed.drag) return;
     const looks = S.looks;
     const groups = Object.keys(ed.patch?.groups || {});
     if (ed.group && !groups.includes(ed.group)) ed.group = null;
@@ -276,27 +448,9 @@
           h('button', { class: ed.preview ? 'on' : '', onclick: () => setPreview(!ed.preview) }, ed.preview ? 'PREVIEW OFF' : 'PREVIEW'),
           h('button', { disabled: !ed.dirty, onclick: () => { ed.def = JSON.parse(JSON.stringify(ed.base)); ed.def.channels ||= {}; ed.def.groups ||= {}; ed.dirty = false; pushPreview(); schedule(); } }, 'REVERT'),
           ed.look ? h('button', { onclick: () => lx.fire(ed.space, ed.look) }, 'FIRE') : null,
-          S.onAir ? h('span', { class: 'tag air' }, 'ON AIR') : null),
-        groups.length ? groups.map(g => {
-          const v = groupLevel(g);
-          return h('div', { class: 'gsl' + (ed.group === g ? ' sel' : '') },
-            h('label', { title: g, onclick: () => { ed.group = ed.group === g ? null : g; schedule(); } }, ed.patch.groups[g].label || g),
-            h('input', { type: 'range', min: 0, max: 100, value: v, oninput: e => { setGroup(g, e.target.value); e.target.nextSibling.value = e.target.value; ed._t = 1; } , onchange: schedule }),
-            h('input', { type: 'number', min: 0, max: 100, value: v, onchange: e => { setGroup(g, e.target.value); schedule(); } }));
-        }) : h('div', { class: 'dim' }, 'NO GROUPS'),
-        ed.group ? h('div', { class: 'fx', style: { marginTop: '12px' } },
-          h('div', { class: 'hd' }, `PARAMETERS · ${(ed.patch.groups[ed.group].label || ed.group).toUpperCase()}`, h('span', { class: 'r' }, fx.length ? 'DMX 0-255' : 'INTENSITY ONLY')),
-          fx.map(f => {
-            const t = ed.patch.fixtureTypes[f[1]];
-            return h('div', { class: 'f' }, h('div', {}, `${f[0]} ${f[4] || ''}`, h('span', { class: 'mut' }, `  ${t.model} · ${f[2]}/${f[3]}`)),
-              t.params.map(([pn, off, size]) => {
-                const k = `${f[2]}/${f[3] + off - 1}`;
-                const cur = lx.dmx(ed.def.channels[k] ?? 0);
-                return h('div', { class: 'p' }, h('span', {}, pn + (size > 1 ? ' (16b)' : '')),
-                  h('input', { type: 'number', min: 0, max: 255, value: cur, onchange: e => { const d = Math.max(0, Math.min(255, Number(e.target.value) || 0)); ed.def.channels[k] = Math.round(d / 2.55 * 100) / 100; ed.dirty = true; pushPreview(); schedule(); } }),
-                  h('span', { class: 'mut' }, k));
-              }));
-          })) : h('div', { class: 'mut', style: { marginTop: '10px', fontSize: '11px' } }, 'SELECT A GROUP FOR FIXTURE PARAMETERS')),
+          S.onAir ? h('span', { class: 'tag air' }, 'ON AIR') : null,
+          layoutSwitch()),
+        groupArea(groups), paramBlock(fx)),
       h('div', { class: 'col' },
         h('div', { class: 'panel form' },
           h('div', { class: 'hd' }, 'RECORD NEW'),

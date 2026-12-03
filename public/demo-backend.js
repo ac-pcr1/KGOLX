@@ -54,14 +54,21 @@ export function createDemoBackend(config) {
     ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/rollback$/, (b, m) => engine.rollback(m[1], m[2], b.version, P(b))],
     ['POST', /^\/api\/spaces\/([^/]+)\/chase$/, (b, m) => engine.fireChase(m[1], b.chase, { ...P(b), loop: b.loop })],
     ['POST', /^\/api\/spaces\/([^/]+)\/chase\/stop$/, (b, m) => engine.stopChase(m[1], P(b))],
+    // Companion-style GETs and the Stream Deck Studio dials (public/v2/deckmap.js must be loaded first).
+    ['GET', /^\/api\/fire\?/, (b, m, q) => engine.fire(q.get('space'), q.get('look'), { by: 'companion', source: 'companion', override: q.get('override') === '1' })],
+    ['GET', /^\/api\/onair\?/, (b, m, q) => engine.setOnAir(q.get('space'), q.get('on') === '1', { by: 'companion', source: 'companion' })],
+    ['GET', /^\/api\/dial\/push\?/, (b, m, q) => { const d = q.get('dial'); const r = globalThis.LXDeckMap.dialStep(engine.state(), d, dialPos[d], 0); if (!r.item) return { ok: false, message: 'Nothing to fire on that dial' }; dialPos[d] = r.pos; return engine.fire(r.item.space, r.item.look, { by: 'companion', source: 'companion', override: q.get('override') === '1' }); }],
+    ['GET', /^\/api\/dial\?/, (b, m, q) => { const d = q.get('dial'); const r = globalThis.LXDeckMap.dialStep(engine.state(), d, dialPos[d], +(q.get('step') || 0)); dialPos[d] = r.pos; return globalThis.LXDeckMap.dialText(r); }],
+    ['GET', /^\/api\/companion-dial\/([^/?]+)/, (b, m) => globalThis.LXDeckMap.dialText(globalThis.LXDeckMap.dialStep(engine.state(), m[1], dialPos[m[1]], 0))],
   ];
+  const dialPos = {};
   return {
     demo: true,
     engine,
     async call(method, path, body = {}) {
       for (const [mm, re, fn] of routes) {
         const m = path.match(re);
-        if (mm === method && m) { try { return fn(body || {}, m); } catch (e) { return { ok: false, message: e.message }; } }
+        if (mm === method && m) { try { return fn(body || {}, m, new URL(path, 'http://x').searchParams); } catch (e) { return { ok: false, message: e.message }; } }
       }
       return { ok: false, message: 'Not available in the demo' };
     },

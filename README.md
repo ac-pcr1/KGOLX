@@ -50,8 +50,8 @@ station file loads, every trigger in it lands, KFSN fails over mid-hit, a new sp
 a KFSN server answers the panel, Companion, RossTalk and the feed).
 
 Demo without a server: `npm run demo` writes `dist/demo-kgo.html` (also `dist/demo.html`) and `dist/demo-kfsn.html`,
-one file per station with the panel and the engine running in the browser. Good for showing people; nothing leaves
-the page.
+one file per station with the panel and the engine running in the browser, plus `-rundown`, `-deck` and `-edit-a/b/c`
+copies that open on one view or Edit layout. Good for showing people; nothing leaves the page.
 
 ## How it decides
 
@@ -196,6 +196,23 @@ The URLs are the same at every station, with that station's space ids (KFSN: `ma
 `/api/companion-peer` for which copy leads. Companion's own RossTalk listener also works: map `CC page/row/col` under
 `triggers.cc`. Either copy answers these; the follower passes them to the leader.
 
+### Stream Deck Studio (1RU) map and dials
+
+The deck in use is the Elgato Stream Deck Studio: 32 keys in two rows of 16, a push dial at each end, driven by
+Companion. `node tools/companion-map.js [station] --base=http://10.x.x.x:8080` writes `dist/companion-<station>.json`
+and `.md`: every key's row, column, label and GET URL, page by page. STUDIO puts talent across the top row and
+scenic plus effects along the bottom, with AIR and BLACK OUT always bottom right; the top-right key flips to
+B STUDIOS (every secondary space's looks, OFF last). The Stream Deck monitor view draws the same map.
+
+The dials are a first proposal: turning only moves a pointer, so nothing changes on air until the push.
+
+| Dial | Turn | Push | Text for the dial's strip |
+| --- | --- | --- | --- |
+| Left: STUDIO CUE | `/api/dial?dial=studio&step=-1` / `step=1` (talent, then scenic) | `/api/dial/push?dial=studio` (on-air lockout applies) | `/api/companion-dial/studio` |
+| Right: B STUDIO | `/api/dial?dial=b&step=-1` / `step=1` (every B-studio look) | `/api/dial/push?dial=b` | `/api/companion-dial/b` |
+
+`dial=<space id>` walks one space's looks. The first turn starts from what is live.
+
 On the switcher, hits are `macro on STUDIO_A-HIT1` to `HIT4` and `macro on STUDIO_A-HITSTOP`, plus the built-in
 `CHASE main niners` and `STOPCHASE main`. Closure 5 fires 49ers FX and closure 6 stops it (placeholder inputs).
 
@@ -305,15 +322,26 @@ not inside the real viewers, which need a GPU browser.
 
 ## Panel v2
 
-`/` (also `rundown.html`) is the control-room panel: a rundown of cues, one per row, each a Studio talent look (it
-brings its set, as the Eos macros did) or a B-studio look the PCR calls on request. GO fires the NEXT row; Space is GO.
-Scenic overlays, effects and every B studio sit beside it. EDIT RUNDOWN adds, orders and removes rows and shows each
-row's playlist command (RossTalk `LOOK <space> <look>`, or `GET /api/fire?space=..&look=..`), so the playlist can fire
-the same cues. The rundown order is kept per panel in the browser for now.
+`/` is the Studio control page for the control rooms, with a VIEW switch in the Studio bar over the same live state.
+Each panel remembers its view; TILES is the default.
 
-`deck.html` is the Stream Deck monitor for the PC beside a Stream Deck: what is live in the Studio and each B studio,
-and the Stream Deck XL key layout (8 x 4 per page) with each key's Companion URL in its tooltip.
+- **TILES:** talent tiles (each brings its set, as the Eos macros did), scenic overlays, effects, and the B studios the
+  PCR calls on request on the right. B-studio buttons stay live while the Studio is on air.
+- **RUNDOWN:** one cue per row, a Studio talent look or a B-studio look. GO fires the NEXT row; Space is GO in this
+  view. EDIT RUNDOWN adds, orders and removes rows and shows each row's playlist command (RossTalk
+  `LOOK <space> <look>`, or `GET /api/fire?space=..&look=..`). The rundown order is kept per panel in the browser for now.
+- **STREAM DECK:** the monitor for the PC beside the Stream Deck Studio: what is live, and the deck itself, two rows of
+  16 keys with a push dial at each end, drawn from `public/v2/deckmap.js` (the same map the Companion export uses).
+  Keys and dials are clickable; each key's Companion URL is in its tooltip.
 
-Behind the nav: SPACES (every B studio on one page), EDIT (levels, per-fixture parameters in DMX values, preview,
-record, update, delete, history and rollback), sACN (live output per universe, every address labelled from the patch),
-SETUP (read only) and LOG. The first panel is still at `legacy.html`.
+`rundown.html` and `deck.html` open the same page on that view. Behind the nav: B STUDIOS (every secondary space on
+one page), EDIT, sACN (live output per universe, every address labelled from the patch), SETUP (read only) and LOG.
+The first panel is still at `legacy.html`.
+
+EDIT has a LAYOUT switch for the group controls, remembered per panel: **A FADERS** (compact console faders in banks
+by area), **B ROWS** (numbered rows with a level bar, nudge keys and an Eos-style command line such as `3 @ 50`,
+`1 thru 4 @ full` or `keys @ +10`), **C GRID** (tiles by area with their fixture type; tap several, then set them
+from the keypad or the trim wheel) and **SLIDERS** (the first layout). Areas are TALENT, SET, FIXTURE TYPES, HOUSE
+and OTHER, guessed from the group's name unless the group sets `"area"` in the station file. Eos groups split across
+universes show as one control. Every layout shares per-fixture parameters in DMX values, preview, record, update,
+delete, history and rollback.

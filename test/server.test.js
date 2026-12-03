@@ -69,6 +69,32 @@ test('UDP closure and Companion GET', async () => {
   assert.equal(txt, 'Off');
 });
 
+test('Stream Deck Studio dials: turn picks, push fires, feedback text follows', async () => {
+  const txt = p => fetch(base + p).then(r => r.text());
+  const st = await get('/api/state');
+  const S = st.spaces.find(x => x.id === 'main');
+  const lbl = n => S.looks.find(l => l.name === n).label;
+  const live = S.stack?.length ? S.stack : [S.look];
+  const order = [...S.dayparts, ...S.specials];
+  const start = order.findIndex(n => live.includes(n));
+  const want = order[(start + 1 + order.length) % order.length];
+  assert.equal((await txt('/api/dial?dial=studio&step=1')).replace(' · LIVE', ''), lbl(want));
+  assert.equal(await txt('/api/companion-dial/studio'), await txt('/api/dial?dial=studio&step=0'));
+  // B studio dial: first turn from nothing live lands on the first B-studio look; push fires it.
+  await get('/api/fire?space=greenscreen&look=off');
+  for (const sp of st.spaces.filter(x => x.id !== 'main')) await get(`/api/fire?space=${sp.id}&look=off`);
+  assert.equal(await txt('/api/dial?dial=interview&step=1'), 'Interview Space Standard');
+  assert.equal(await txt('/api/dial?dial=interview&step=1'), 'Interview Space Warm');
+  const r = await get('/api/dial/push?dial=interview');
+  assert.equal(r.ok, true);
+  assert.equal((await get('/api/state')).spaces.find(x => x.id === 'interview').look, 'warm');
+  assert.equal(await txt('/api/companion-dial/interview'), 'Interview Space Warm · LIVE');
+  assert.equal(await txt('/api/dial?dial=interview&step=-2'), 'Interview Space Off');
+  await get('/api/fire?space=interview&look=off');
+  assert.match(await txt('/api/dial?dial=b&step=1'), /^Green Screen VR /);
+  assert.equal((await fetch(base + '/api/dial/push')).status >= 400, true);
+});
+
 test('on-air lockout answers 409 to the panel', async () => {
   await post('/api/spaces/interview/onair', { on: true });
   const r = await fetch(`${base}/api/spaces/interview/fire`, { method: 'POST', body: JSON.stringify({ look: 'warm' }) });

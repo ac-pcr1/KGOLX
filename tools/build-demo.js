@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Builds dist/demo.html (the Rundown panel) and dist/demo-<station>-legacy.html (the first panel): self-contained pages and the real engine
+// Builds dist/demo.html (the Studio control page) and dist/demo-<station>-legacy.html (the first panel): self-contained pages and the real engine
 // running in the browser (simulated studios, no server, no network). Good for showing people.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -38,23 +38,34 @@ for (const id of stations) {
   console.log(`Wrote ${names.map(n => `dist/${n}`).join(' and ')} (${Math.round(out.length / 1024)} KB)`);
 }
 
-// Panel v2 Studio designs: dist/demo-<station>-<design>.html, same in-page engine, the v2 shell and one design.
-const DESIGNS = ['rundown', 'deck'];
+// Panel v2: dist/demo-<station>.html is the Studio control page (TILES view, with the RUNDOWN and STREAM DECK views
+// one tap away). The other files open the same page on one view or on an Edit Levels layout, for side-by-side looks.
+const V2 = ['v2/deckmap.js', 'v2/core.js', 'v2/design-touch.js', 'v2/design-rundown.js', 'v2/design-deck.js'];
+const VARIANTS = [
+  ['', '', 'Studio'],
+  ['-rundown', ' data-view="rundown"', 'Studio, rundown view'],
+  ['-deck', ' data-view="deck"', 'Studio, Stream Deck view'],
+  ['-edit-a', ' data-start="edit" data-edit="faders"', 'Edit Levels A, faders'],
+  ['-edit-b', ' data-start="edit" data-edit="rows"', 'Edit Levels B, rows'],
+  ['-edit-c', ' data-start="edit" data-edit="grid"', 'Edit Levels C, grid'],
+];
 for (const id of stations) {
   const config = JSON.parse(read(`config/stations/${id}.json`));
   const title = config.panel?.title || config.controller?.name || 'KGOLX';
-  for (const d of DESIGNS) {
-    const js = [
-      strip(read('src/station.js')), strip(read('src/engine.js')), strip(read('public/demo-backend.js')),
-      `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)});`,
-      'window.LX_BACKEND.demo = true;',
-      read('public/v2/core.js'), read(`public/v2/design-${d}.js`),
-    ].join('\n').replace(/<\/script/gi, '<\\/script');
-    const out = read(`public/${d}.html`)
+  const js = [
+    read('public/v2/deckmap.js'),
+    strip(read('src/station.js')), strip(read('src/engine.js')), strip(read('public/demo-backend.js')),
+    `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)});`,
+    'window.LX_BACKEND.demo = true;',
+    ...V2.slice(1).map(f => read(`public/${f}`)),
+  ].join('\n').replace(/<\/script/gi, '<\\/script');
+  for (const [suffix, attrs, what] of VARIANTS) {
+    const out = read('public/index.html')
       .replace('<link rel="stylesheet" href="v2/core.css">', () => `<style>\n${read('public/v2/core.css')}\n</style>`)
-      .replace(/<script src="v2\/core.js"><\/script>\s*<script src="v2\/design-[a-z]+.js"><\/script>/, () => `<script type="module">\n${js}\n</script>`)
-      .replace(/<title>[^<]*<\/title>/, `<title>${title} · Studio ${d} (demo)</title>`);
-    const ns = [`demo-${id}-${d}.html`, ...(d === 'rundown' ? [`demo-${id}.html`, ...(id === 'kgo' ? ['demo.html'] : [])] : [])];
+      .replace(/(<script src="v2\/[a-z-]+\.js"><\/script>\s*)+/, () => `<script type="module">\n${js}\n</script>\n`)
+      .replace('<body>', `<body${attrs}>`)
+      .replace(/<title>[^<]*<\/title>/, `<title>${title} · ${what} (demo)</title>`);
+    const ns = [`demo-${id}${suffix}.html`, ...(suffix === '' && id === 'kgo' ? ['demo.html'] : [])];
     for (const n of ns) fs.writeFileSync(path.join(ROOT, 'dist', n), out);
     console.log(`Wrote ${ns.map(n => `dist/${n}`).join(', ')} (${Math.round(out.length / 1024)} KB)`);
   }

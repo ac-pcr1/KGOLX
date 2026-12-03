@@ -51,6 +51,7 @@ pub struct Server {
     level_seq: AtomicU64,
     looks_file: PathBuf,
     state_file: PathBuf,
+    dials: Mutex<HashMap<String, usize>>,
 }
 
 type Out = Result<Reply, String>;
@@ -163,7 +164,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
         hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
-        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, state_file,
+        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, state_file, dials: Mutex::new(HashMap::new()),
     });
 
     // ---------- inputs ----------
@@ -697,6 +698,29 @@ impl Server {
                 let rem = s["chase"].get("remainingSec").filter(|v| !v.is_null()).map(|v| format!(" · {}s", v)).unwrap_or_default();
                 Ok(Reply::Text(format!("{}{}{}", label, air, rem)))
             }
+            // Stream Deck Studio dials: turn moves a pointer (nothing changes on air), push fires it.
+            ("GET", ["dial"]) => {
+                let Some(d) = req.q("dial").filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect::<String>()) else { return Some(Err("dial is required".into())) };
+                let step: f64 = req.q("step").filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(0.0)).unwrap_or(0.0);
+                let st = lock(&self.core).e.state();
+                let mut dm = self.dials.lock().unwrap_or_else(|e| e.into_inner());
+                let (pos, item) = dial_step(&st, &d, dm.get(&d).copied(), step as i64);
+                match pos { Some(p) => { dm.insert(d, p); } None => { dm.remove(&d); } }
+                Ok(Reply::Text(dial_text(&item)))
+            }
+            ("GET", ["dial", "push"]) => {
+                let Some(d) = req.q("dial").filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect::<String>()) else { return Some(Err("dial is required".into())) };
+                let st = lock(&self.core).e.state();
+                let (pos, item) = { let mut dm = self.dials.lock().unwrap_or_else(|e| e.into_inner()); let r = dial_step(&st, &d, dm.get(&d).copied(), 0); if let Some(p) = r.0 { dm.insert(d.clone(), p); } r };
+                let _ = pos;
+                let Some(it) = item else { return Some(Err("Nothing to fire on that dial".into())) };
+                return sub(cmd(vec![("op", json!("fire")), ("space", json!(it.space)), ("look", json!(it.look)), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["companion-dial", d]) => {
+                let st = lock(&self.core).e.state();
+                let cur = self.dials.lock().unwrap_or_else(|e| e.into_inner()).get(*d).copied();
+                Ok(Reply::Text(dial_text(&dial_step(&st, d, cur, 0).1)))
+            }
             ("GET", ["companion-peer"]) => {
                 let c = lock(&self.core);
                 let st = c.p.status(c.e.now());
@@ -708,4 +732,50 @@ impl Server {
             _ => return None,
         })
     }
+}
+
+
+// ---------- Stream Deck Studio dials (same rules as public/v2/deckmap.js) ----------
+#[derive(Clone, Debug)]
+struct DialItem { space: String, look: String, label: String, live: bool }
+
+fn dial_list(st: &Value, dial: &str) -> Vec<DialItem> {
+    let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
+    let Some(studio) = spaces.iter().find(|s| s["id"] == "main").or_else(|| spaces.first()).cloned() else { return vec![] };
+    let names = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+    let looks = |s: &Value| -> Vec<(String, String)> { s["looks"].as_array().map(|a| a.iter().map(|l| (l["name"].as_str().unwrap_or("").to_string(), l["label"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default() };
+    let label = |s: &Value, n: &str| looks(s).into_iter().find(|(k, _)| k == n).map(|(_, l)| if l.is_empty() { n.to_string() } else { l }).unwrap_or_else(|| n.to_string());
+    if dial == "studio" {
+        let stack = names(&studio["stack"]);
+        let live = |n: &str| if !stack.is_empty() { stack.iter().any(|x| x == n) } else { studio["look"].as_str() == Some(n) };
+        let (dp, sp) = (names(&studio["dayparts"]), names(&studio["specials"]));
+        let list: Vec<String> = if !dp.is_empty() || !sp.is_empty() { dp.into_iter().chain(sp).collect() } else { looks(&studio).into_iter().map(|(k, _)| k).filter(|k| k != "off").collect() };
+        let have = looks(&studio);
+        let sid = studio["id"].as_str().unwrap_or("").to_string();
+        return list.into_iter().filter(|n| have.iter().any(|(k, _)| k == n)).map(|n| DialItem { space: sid.clone(), label: label(&studio, &n), live: live(&n), look: n }).collect();
+    }
+    let mut out = vec![];
+    for b in spaces.iter().filter(|s| if dial == "b" { s["id"] != studio["id"] } else { s["id"] == dial }) {
+        let bid = b["id"].as_str().unwrap_or("").to_string();
+        let bname = b["name"].as_str().unwrap_or("").to_string();
+        let ls = looks(b);
+        for (k, l) in ls.iter().filter(|(k, _)| k != "off").chain(ls.iter().filter(|(k, _)| k == "off")) {
+            let lab = if l.is_empty() { k.clone() } else { l.clone() };
+            out.push(DialItem { space: bid.clone(), look: k.clone(), label: format!("{} {}", bname, lab), live: b["look"].as_str() == Some(k.as_str()) && k != "off" });
+        }
+    }
+    out
+}
+
+fn dial_step(st: &Value, dial: &str, pos: Option<usize>, step: i64) -> (Option<usize>, Option<DialItem>) {
+    let l = dial_list(st, dial);
+    if l.is_empty() { return (None, None); }
+    let n = l.len() as i64;
+    let mut i: i64 = match pos { Some(p) if (p as i64) < n => p as i64, _ => match l.iter().position(|x| x.live) { Some(p) => p as i64, None => if step > 0 { -1 } else { 0 } } };
+    i = ((i + step) % n + n) % n;
+    (Some(i as usize), Some(l[i as usize].clone()))
+}
+
+fn dial_text(item: &Option<DialItem>) -> String {
+    match item { None => "-".into(), Some(x) => format!("{}{}", x.label, if x.live { " · LIVE" } else { "" }) }
 }

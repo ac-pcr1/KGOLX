@@ -169,3 +169,27 @@ test('an unknown station name stops with the list of stations', async () => {
   assert.equal(code, 2);
   assert.match(err, /Stations here: kfsn, kgo|Stations here: kgo, kfsn/);
 });
+
+test('Stream Deck Studio map: 2 x 16 keys, page key top right, AIR and BLACK OUT bottom right, dials walk looks', async () => {
+  await import('../public/v2/deckmap.js');
+  const M = globalThis.LXDeckMap;
+  for (const id of ['kgo', 'kfsn']) {
+    const cfg = JSON.parse(fs.readFileSync(new URL(`../config/stations/${id}.json`, import.meta.url)));
+    const st = new Engine(cfg, {}).state();
+    const P = M.deckPages(st, 'http://x');
+    assert.equal(M.KEYS, 32); assert.equal(M.COLS, 16);
+    for (const p of P) {
+      assert.equal(p.keys.length, 32);
+      assert.equal(p.keys[15].kind, 'pg');
+      if (p.name.startsWith('STUDIO')) { assert.equal(p.keys[30].kind, 'air'); assert.equal(p.keys[31].kind, 'bo'); }
+    }
+    const S = st.spaces[0];
+    const looks = P.filter(p => p.name.startsWith('STUDIO')).flatMap(p => p.keys).filter(k => k && (k.kind === 't' || k.kind === 's')).map(k => k.act.look);
+    assert.deepEqual(looks.sort(), [...(S.dayparts || []), ...(S.specials || [])].sort());
+    const bKeys = P.filter(p => p.name.startsWith('B STUDIOS')).flatMap(p => p.keys).filter(k => k && k.kind === 'b');
+    assert.equal(bKeys.length, st.spaces.slice(1).reduce((n, s) => n + s.looks.length, 0));
+    const d = M.dialStep(st, 'studio', null, 1);
+    assert.ok(d.item && d.count === looks.length);
+    assert.equal(M.dialStep(st, 'studio', d.pos, -1).pos, (d.pos - 1 + d.count) % d.count);
+  }
+});

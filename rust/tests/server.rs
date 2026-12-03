@@ -102,6 +102,17 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     let t = get_text(p, "/api/companion/main");
     assert!(t.starts_with("FX: Flash · ") && t.ends_with('s'), "{}", t);
     get(p, "/api/chase/stop");
+    // Stream Deck Studio dials: KFSN Studio walks talent then scenic; push fires the pointer.
+    get(p, "/api/fire?space=main&look=am");
+    assert_eq!(get_text(p, "/api/dial?dial=studio&step=1"), "Midday");
+    assert_eq!(get_text(p, "/api/dial?dial=studio&step=-2"), "Breaking news");
+    assert_eq!(get_text(p, "/api/companion-dial/studio"), "Breaking news");
+    assert_eq!(get(p, "/api/dial/push?dial=studio")["ok"], true);
+    assert_eq!(get(p, "/api/state")["spaces"][0]["look"], "breaking");
+    assert_eq!(get_text(p, "/api/companion-dial/studio"), "Breaking news · LIVE");
+    get(p, "/api/fire?space=flashcam1&look=off");
+    assert_eq!(get_text(p, "/api/dial?dial=b&step=1"), "FlashCam On");
+    get(p, "/api/fire?space=main&look=am");
     // RossTalk
     let mut s = TcpStream::connect(("127.0.0.1", p + 1)).unwrap();
     s.write_all(b"macro on KFSN-BREAKING\r\n").unwrap();

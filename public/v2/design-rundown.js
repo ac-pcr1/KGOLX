@@ -1,4 +1,4 @@
-// Studio design: RUNDOWN. The control-room view. One cue per row: a Studio talent look (it brings its set,
+// Studio view: RUNDOWN. A secondary control-room view. One cue per row: a Studio talent look (it brings its set,
 // as the Eos macro did) or a B-studio look the PCR calls on request. NEXT pointer, GO / BACK / SKIP.
 // Scenic overlays and B studios sit beside it. Any row can also come from the playlist as RossTalk
 // "LOOK <space> <look>" (or GET /api/fire?space=..&look=..), shown on each row in EDIT RUNDOWN.
@@ -48,7 +48,7 @@
   const isLive = r => { const S = lx.space(r.space); return S ? (r.space === S0().id ? lx.isLive(S, r.look) : S.look === r.look) : false; };
   const B = () => lx.state.spaces.filter(s => s.id !== S0().id);
 
-  lx.studioDesign = (root) => {
+  lx.designs.rundown = (root) => {
     const S = S0();
     if (!rows) rows = (load() || (S.dayparts || []).map(look => ({ space: S.id, look }))).filter(valid);
     rows = rows.filter(valid);
@@ -108,7 +108,7 @@
           h('button', { class: 'danger', style: { width: '100%', marginTop: '12px', height: '48px' }, onclick: () => lx.blackout(S.id) }, 'STUDIO BLACKOUT'))));
   };
   document.addEventListener('keydown', e => {
-    if (lx.page !== 'studio' || e.target.matches?.('input,select,textarea')) return;
+    if (lx.page !== 'studio' || lx.view !== 'rundown' || e.target.matches?.('input,select,textarea')) return;
     if (e.code === 'Space') { e.preventDefault(); document.querySelector('.rd .go .g')?.click(); }
   });
 })();

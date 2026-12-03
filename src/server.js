@@ -12,6 +12,8 @@ import { startRossTalk, startClosureUdp } from './inputs.js';
 import { execCommand, encodeB64 } from './commands.js';
 import { PeerNode } from './peer.js';
 import { simulationStart, defaultHitSpace } from './station.js';
+import '../public/v2/deckmap.js';
+const { dialStep, dialText } = globalThis.LXDeckMap;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = '0.3.0';
@@ -287,6 +289,20 @@ route('GET', '/api/companion/:id', (q, p) => {
   if (!s) throw new Error('Unknown space');
   return { __text: `${s.panic ? 'WORK LIGHT' : (s.lookLabel || 'Off')}${s.onAir ? ' · ON AIR' : ''}${s.chase && s.chase.remainingSec != null ? ` · ${s.chase.remainingSec}s` : ''}` };
 });
+// Stream Deck Studio dials: turn moves a pointer (nothing changes on air), push fires it, feedback shows it.
+const dialPos = {};
+const dialCheck = d => { if (!d) throw new Error('dial is required'); return String(d).slice(0, 40); };
+route('GET', '/api/dial', (q) => {
+  const d = dialCheck(q.get('dial')); const r = dialStep(engine.state(), d, dialPos[d], +(q.get('step') || 0));
+  dialPos[d] = r.pos; return { __text: dialText(r) };
+});
+route('GET', '/api/dial/push', (q) => {
+  const d = dialCheck(q.get('dial')); const r = dialStep(engine.state(), d, dialPos[d], 0);
+  if (!r.item) throw new Error('Nothing to fire on that dial');
+  dialPos[d] = r.pos;
+  return submit({ op: 'fire', space: r.item.space, look: r.item.look, override: q.get('override') === '1', source: 'companion', by: qby(q) });
+});
+route('GET', '/api/companion-dial/:dial', (q, p) => { const r = dialStep(engine.state(), p.dial, dialPos[p.dial], 0); return { __text: dialText(r) }; });
 // Companion text for the leader/follower state of this copy, e.g. on a status button.
 route('GET', '/api/companion-peer', () => {
   const st = peer.status();
