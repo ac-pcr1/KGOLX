@@ -173,6 +173,17 @@
     lx.designs[v](root, lx);
   }, { onLevels: () => lx.studioLevels?.() });
 
+  // Live output in Eos data colours, against the last value seen: rising blue, falling green, a steady value keeps
+  // the colour of its last move, steady with no move seen is tracked magenta, zero is grey. Lighter while moving.
+  const dirs = new Map();
+  lx.liveClass = (key, v) => {
+    const d = dirs.get(key), now = Date.now();
+    let c = d ? d.c : 'd-trk', t = d ? d.t : 0;
+    if (d && v !== d.v) { c = v > d.v ? 'd-up' : 'd-down'; t = now; }
+    dirs.set(key, { v, c, t });
+    return v ? c + (now - t < 600 ? ' mv' : '') : 'd-def';
+  };
+
   // ---------- SPACES: every non-studio space on one page ----------
   lx.addPage('spaces', 'SPACES', (root) => {
     const list = lx.state.spaces.filter(s => s.id !== lx.studio.id);
@@ -186,6 +197,7 @@
           h('div', { class: 'dim m', style: { fontSize: '11px' } }, off ? '—' : (S.lookLabel || lx.label(S, S.look)), S.fading ? ' · FADE' : '', S.panic ? ' · PANIC' : ''),
           h('div', { class: 'lk' }, S.looks.filter(l => l.name !== 'off').map(l =>
             h('button', { class: S.look === l.name ? 'cur' : '', onclick: () => lx.fire(S.id, l.name) }, l.label.toUpperCase()))),
+          h('div', { class: 'glv', 'data-sid': S.id }),
           h('div', { class: 'ft' },
             h('button', { class: S.onAir ? 'on' : '', onclick: () => lx.onAir(S.id, !S.onAir) }, S.onAir ? 'ON AIR' : 'AIR'),
             h('button', { class: 'lk', onclick: () => lx.fire(S.id, 'off') }, 'OFF'),
@@ -193,7 +205,24 @@
             h('span', { style: { marginLeft: 'auto' }, class: so?.warning ? 'tag warn' : '' },
               !so ? 'NO AUTO-RESET' : off ? `RESET ${so.afterMin}m IDLE` : so.remainingSec != null ? `RESET IN ${Math.ceil(so.remainingSec / 60)}m` : `RESET ${so.afterMin}m IDLE`)));
       }))));
-  });
+    spaceLevels();
+  }, { onLevels: () => spaceLevels() });
+  // Group levels on each B Studio card, in the same Eos colours as the sACN view.
+  const gLabels = {};
+  function spaceLevels() {
+    for (const el of document.querySelectorAll('.glv[data-sid]')) {
+      const sid = el.dataset.sid, lv = lx.levels?.[sid]?.groups; if (!lv) continue;
+      if (!gLabels[sid]) { gLabels[sid] = {}; backend.call('GET', `/api/spaces/${sid}/patch`).then(p => { for (const [g, d] of Object.entries(p?.groups || {})) gLabels[sid][g] = d.label || g; spaceLevels(); }).catch(() => {}); }
+      const ks = Object.keys(lv);
+      if (el.childElementCount !== ks.length) el.replaceChildren(...ks.map(g => h('span', { 'data-g': g }, h('em', {}, ''), h('b', {}, ''))));
+      for (const s of el.children) {
+        const g = s.dataset.g, v = Math.round(lv[g] ?? 0);
+        s.className = lx.liveClass(`${sid}:${g}`, v);
+        s.firstChild.textContent = (gLabels[sid][g] || g).replace(/_/g, ' ');
+        s.lastChild.textContent = v ? `${v}` : '0';
+      }
+    }
+  }
 
   // ---------- EDIT LEVELS ----------
   const ed = { space: null, look: null, def: null, base: null, patch: null, group: null, preview: false, hist: null, dirty: false };
@@ -205,6 +234,12 @@
     ed.def = JSON.parse(JSON.stringify(ed.base));
     ed.def.channels = ed.def.channels || {};
     ed.def.groups = ed.def.groups || {};
+    // Eos data colours compare each level with the previous cue; here that is the look before it in the space's list.
+    const list = (lx.space(ed.space)?.looks || []).filter(l => l.name !== 'off');
+    const i = name ? list.findIndex(l => l.name === name) : list.length;
+    ed.prevName = i > 0 ? list[i - 1].name : null;
+    ed.prev = ed.prevName ? await backend.call('GET', `/api/looks/${ed.space}/${ed.prevName}`) : null;
+    if (ed.prev?.error) ed.prev = null;
     if (name) backend.call('GET', `/api/looks/${ed.space}/${name}/history`).then(hs => { ed.hist = hs; schedule(); });
     if (ed.preview) pushPreview();
   }
@@ -213,9 +248,10 @@
     const u = d.u; const ch = Array.isArray(d.ch) ? d.ch : [];
     return ch.map(a => `${u}/${a}`);
   }
-  function groupLevel(g) {
-    if (ed.def.groups[g] != null) return ed.def.groups[g];
-    const a = groupAddrs(g).map(k => ed.def.channels[k] ?? 0);
+  function groupLevel(g, def = ed.def) {
+    if (!def) return 0;
+    if (def.groups?.[g] != null) return def.groups[g];
+    const a = groupAddrs(g).map(k => def.channels?.[k] ?? 0);
     return a.length ? Math.round(a.reduce((x, y) => x + y, 0) / a.length) : 0;
   }
   function setGroup(g, v) {
@@ -257,11 +293,12 @@
       return false;
     });
   }
-  // ---------- Edit Levels group layouts (A faders, B rows, C grid, plus the first sliders) ----------
+  // ---------- Edit Levels group layouts: FADERS (default), ROWS, GRID ----------
   // Groups are shown by area: TALENT, SET, FIXTURE TYPES, HOUSE, OTHER. A group's "area" in the station file wins;
   // otherwise it is guessed from its name. Eos groups split across universes ("... (universe 2)") show as one control.
-  const LAYOUTS = [['faders', 'A FADERS'], ['rows', 'B ROWS'], ['grid', 'C GRID'], ['sliders', 'SLIDERS']];
+  const LAYOUTS = [['faders', 'FADERS'], ['rows', 'ROWS'], ['grid', 'GRID']];
   lx.editLayout = document.body?.dataset.edit || store.get('lx2.editLayout') || 'faders';
+  if (!LAYOUTS.some(([id]) => id === lx.editLayout)) lx.editLayout = 'faders';
   const AREAS = [['house', /practical|work|house/i], ['talent', /(^|_|\s)ad(_|\s|$)|chair|talent|key|fill|back(?!ing)|boost|traffic|lamp/i],
     ['set', /set|led|chroma|cyc|backing|bg|spill|tape|rgb|scenic/i], ['types', /(^|\s)all_|400|quantum|lustr|maverick|astra|48s|fixture/i]];
   const AREA_LABEL = { talent: 'TALENT', set: 'SET', types: 'FIXTURE TYPES', house: 'HOUSE', other: 'OTHER' };
@@ -293,7 +330,14 @@
     return list;
   }
   const byArea = list => AREA_ORDER.map(a => [a, list.filter(e => e.area === a)]).filter(([, l]) => l.length);
-  const eLevel = e => Math.round(e.ids.reduce((s, g) => s + groupLevel(g), 0) / e.ids.length);
+  const eLevel = (e, def = ed.def) => Math.round(e.ids.reduce((s, g) => s + groupLevel(g, def), 0) / e.ids.length);
+  // ETC Eos data colours: red manual (changed, not recorded), blue up from the previous cue, green down,
+  // magenta tracked (unchanged), grey default (nothing there).
+  lx.eosClass = (cur, stored, prev) => cur !== stored ? 'd-man' : !cur && !prev ? 'd-def' : cur > prev ? 'd-up' : cur < prev ? 'd-down' : 'd-trk';
+  const eCls = e => lx.eosClass(eLevel(e), eLevel(e, ed.base), eLevel(e, ed.prev));
+  const EOS = ['d-man', 'd-up', 'd-down', 'd-trk', 'd-def'];
+  const repaint = (e, ...els) => { const c = eCls(e); for (const el of els) { el.classList.remove(...EOS); el.classList.add(c); } markModified(); };
+  const markModified = () => { const t = $('#edmod'); if (t) t.hidden = !ed.dirty; };
   const eSet = (e, v) => { for (const g of e.ids) setGroup(g, v); };
   const eSel = e => e.ids.includes(ed.group);
   const pick = e => { ed.group = eSel(e) ? null : e.ids[0]; schedule(); };
@@ -304,23 +348,18 @@
   const held = { onpointerdown: () => { ed.drag = true; } };
 
   const layouts = {
-    // The first version: one long slider per group.
-    sliders: list => list.map(e => {
-      const v = eLevel(e);
-      return h('div', { class: 'gsl' + (eSel(e) ? ' sel' : '') },
-        h('label', { title: e.ids.join(', '), onclick: () => pick(e) }, e.label),
-        h('input', { type: 'range', min: 0, max: 100, value: v, ...held, oninput: ev => { eSet(e, ev.target.value); ev.target.nextSibling.value = ev.target.value; } }),
-        h('input', { type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, ev.target.value); schedule(); } }));
-    }),
     // A: compact console faders in banks by area, like a desk's fader wing.
     faders: list => h('div', { class: 'efd' }, byArea(list).map(([a, l]) => h('div', { class: 'bank' },
       h('div', { class: 'hd' }, AREA_LABEL[a], h('span', { class: 'r' }, `${l.length}`)),
       h('div', { class: 'strip' }, l.map(e => {
         const v = eLevel(e);
-        const num = h('input', { class: 'val', type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
-        return h('div', { class: 'fd' + (eSel(e) ? ' sel' : '') + (v > 0 ? ' up' : '') },
+        const num = h('input', { class: `val ${eCls(e)}`, type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
+        return h('div', { class: 'fd' + (eSel(e) ? ' sel' : '') },
           num,
-          h('input', { class: 'v', type: 'range', min: 0, max: 100, value: v, 'aria-label': e.label, ...held, oninput: ev => { eSet(e, ev.target.value); num.value = ev.target.value; } }),
+          h('div', { class: 'thr' }, h('i', { class: 'sc' }),
+            h('input', { class: `v ${eCls(e)}`, type: 'range', min: 0, max: 100, value: v, 'aria-label': e.label, ...held,
+              oninput: ev => { eSet(e, ev.target.value); num.value = ev.target.value; repaint(e, num, ev.target); },
+              onwheel: ev => { ev.preventDefault(); const nv = clamp100(eLevel(e) + (ev.deltaY < 0 ? 1 : -1) * (ev.shiftKey ? 5 : 1)); eSet(e, nv); num.value = nv; ev.target.value = nv; repaint(e, num, ev.target); } })),
           h('button', { class: 'nm', title: `${e.label}\n${e.meta}`, onclick: () => pick(e) }, e.label));
       }))))),
     // B: numbered rows with a level bar, nudge keys and an Eos-style command line ("3 @ 50", "1 thru 4 @ full", "keys @ +10").
@@ -331,8 +370,8 @@
         byArea(list).map(([a, l]) => h('div', { class: 'blk' }, h('div', { class: 'hd' }, AREA_LABEL[a]),
           l.map(e => {
             const v = eLevel(e);
-            const fill = h('i', { style: { width: `${v}%` } }), val = h('input', { type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
-            const setX = ev => { const r = ev.currentTarget.getBoundingClientRect(); const nv = clamp100((ev.clientX - r.left) / (r.width || 1) * 100); fill.style.width = `${nv}%`; val.value = nv; eSet(e, nv); };
+            const fill = h('i', { class: eCls(e), style: { width: `${v}%` } }), val = h('input', { class: eCls(e), type: 'number', min: 0, max: 100, value: v, onchange: ev => { eSet(e, clamp100(ev.target.value)); schedule(); } });
+            const setX = ev => { const r = ev.currentTarget.getBoundingClientRect(); const nv = clamp100((ev.clientX - r.left) / (r.width || 1) * 100); fill.style.width = `${nv}%`; val.value = nv; eSet(e, nv); repaint(e, fill, val); };
             const nudge = d => { eSet(e, clamp100(eLevel(e) + d)); schedule(); };
             return h('div', { class: 'rw' + (eSel(e) ? ' sel' : '') },
               h('span', { class: 'no' }, String(e.num)),
@@ -345,38 +384,111 @@
               h('span', { class: 'mt' }, e.meta));
           }))));
     },
-    // C: tiles by area and fixture type; tap to select several, then set them from the keypad or the wheel strip.
+    // C: numbered tiles by area and fixture type, an Eos-style keypad (the computer keyboard drives it too) and a level wheel.
     grid: list => {
+      ed.glist = list;
       ed.gsel = new Set([...(ed.gsel || [])].filter(k => list.some(e => e.key === k)));
       const sel = list.filter(e => ed.gsel.has(e.key));
-      const apply = fn => { for (const e of sel) eSet(e, clamp100(fn(eLevel(e)))); schedule(); };
-      const entry = ed.kp || '';
-      const key = k => h('button', { onclick: () => { ed.kp = (entry + k).replace(/^0+(?=\d)/, '').slice(0, 3); schedule(); } }, k);
+      const step = ed.fine ? 1 : 5;
+      const avg = () => sel.length ? Math.round(sel.reduce((s, e) => s + eLevel(e), 0) / sel.length) : 0;
+      const tiles = new Map();
+      const kb = t => h('button', { 'data-k': t, class: (t === 'ENTER' ? 'on ' : '') + (ed.kpHit?.t === t && Date.now() - ed.kpHit.at < 180 ? 'hit' : ''), onclick: () => kpKey(t) },
+        t === '-' ? '−' : t === 'CLR' ? 'CLEAR' : t);
+      const avgEl = h('span', { class: 'r' }, sel.length ? `${avg()}%` : '');
+      const knob = h('div', { class: 'knob', style: { transform: `rotate(${ed.wrot || 0}deg)` } });
+      const wv = h('span', { class: 'wv' }, sel.length ? `${avg()}%` : 'SELECT', h('small', {}, ed.wsum ? `${ed.wsum > 0 ? '+' : ''}${ed.wsum}` : `${step}% / CLICK`));
+      // One wheel click moves every selected group by the step; the knob turns and the readouts follow as it moves.
+      const turn = (wel, n) => {
+        if (!sel.length || !n) return;
+        const d = n * step;
+        for (const e of sel) { eSet(e, clamp100(eLevel(e) + d)); const t = tiles.get(e.key); if (t) { const v = eLevel(e); t.b.textContent = v; t.i.style.height = `${v}%`; repaint(e, t.b, t.i); } }
+        ed.wrot = ((ed.wrot || 0) + n * 15) % 360; ed.wsum = (ed.wsum || 0) + d;
+        knob.style.transform = `rotate(${ed.wrot}deg)`;
+        wv.firstChild.textContent = `${avg()}%`; wv.lastChild.textContent = `${ed.wsum > 0 ? '+' : ''}${ed.wsum}`; avgEl.textContent = `${avg()}%`;
+        wel.classList.add('turn');
+        clearTimeout(ed.wt); ed.wt = setTimeout(() => { ed.wsum = 0; wel.classList.remove('turn'); if (!ed.drag) schedule(); }, 700);
+      };
+      lx.gridTurn = n => { const w = $('.egr .whl'); if (w) turn(w, n); };
       let wx = null;
       return h('div', { class: 'egr' },
         h('div', { class: 'areas' }, byArea(list).map(([a, l]) => h('div', { class: 'col2' }, h('div', { class: 'hd' }, AREA_LABEL[a], h('span', { class: 'r' }, `${l.length}`)),
           h('div', { class: 'tl' }, l.map(e => {
             const v = eLevel(e);
-            return h('button', { class: 'gt' + (ed.gsel.has(e.key) ? ' sel' : '') + (v > 0 ? ' up' : ''), title: e.meta,
+            const b = h('b', { class: eCls(e) }, `${v}`), fill = h('i', { class: eCls(e), style: { height: `${v}%` } });
+            tiles.set(e.key, { b, i: fill });
+            return h('button', { class: 'gt' + (ed.gsel.has(e.key) ? ' sel' : ''), title: e.meta,
               onclick: () => { ed.gsel.has(e.key) ? ed.gsel.delete(e.key) : ed.gsel.add(e.key); ed.group = ed.gsel.has(e.key) ? e.ids[0] : (sel.find(x => x !== e)?.ids[0] || null); schedule(); },
-              onwheel: ev => { ev.preventDefault(); eSet(e, clamp100(v + (ev.deltaY < 0 ? 1 : -1) * (ev.shiftKey ? 5 : 1))); schedule(); } },
-              h('span', { class: 'gl' }, e.label), h('b', {}, `${v}`), h('small', {}, [...e.models][0] || `${e.n} CH`), h('i', { style: { height: `${v}%` } }));
+              onwheel: ev => { ev.preventDefault(); eSet(e, clamp100(v + (ev.deltaY < 0 ? 1 : -1) * step)); schedule(); } },
+              h('span', { class: 'gl' }, h('em', {}, `${e.num}`), e.label), b, h('small', {}, [...e.models][0] || `${e.n} CH`), fill);
           }))))),
         h('div', { class: 'kp panel' },
-          h('div', { class: 'hd' }, `${sel.length} SELECTED`, sel.length ? h('span', { class: 'r' }, `${Math.round(sel.reduce((s, e) => s + eLevel(e), 0) / sel.length)}%`) : null),
-          h('div', { class: 'ent' }, entry ? `@ ${entry}` : '@ _'),
-          h('div', { class: 'pad3' }, ['7', '8', '9', '4', '5', '6', '1', '2', '3'].map(key), h('button', { onclick: () => { ed.kp = ''; schedule(); } }, 'CLR'), key('0'),
-            h('button', { class: 'on', disabled: !sel.length || !entry, onclick: () => { const n = clamp100(entry); ed.kp = ''; apply(() => n); } }, 'ENTER')),
-          h('div', { class: 'pad3' }, h('button', { disabled: !sel.length, onclick: () => apply(() => 100) }, 'FULL'), h('button', { disabled: !sel.length, onclick: () => apply(() => 50) }, '50'), h('button', { disabled: !sel.length, onclick: () => apply(() => 0) }, 'OUT')),
-          h('div', { class: 'pad4' }, [-10, -1, 1, 10].map(d => h('button', { disabled: !sel.length, onclick: () => apply(v => v + d) }, d > 0 ? `+${d}` : `−${-d}`))),
-          h('div', { class: 'whl' + (sel.length ? '' : ' off'), title: 'Drag left or right to trim the selection',
-            onpointerdown: ev => { if (!sel.length) return; ed.drag = true; wx = ev.clientX; ev.currentTarget.setPointerCapture?.(ev.pointerId); },
-            onpointermove: ev => { if (wx == null || !ev.buttons) return; const d = Math.trunc((ev.clientX - wx) / 6); if (d) { wx += d * 6; for (const e of sel) eSet(e, clamp100(eLevel(e) + d)); ev.currentTarget.dataset.v = `${d > 0 ? '+' : ''}${d}`; } },
-            onpointerup: () => { wx = null; } }, 'WHEEL ◀ ▶'),
+          h('div', { class: 'hd' }, `${sel.length} SELECTED`, avgEl),
+          h('div', { class: 'ent', title: 'Type on the keyboard: numbers, A or @, T thru, F full, O out, + and −, Enter. Backspace clears one, Shift+Backspace or Esc clears the line.' },
+            (ed.kp || []).length ? ed.kp.join(' ') : sel.length ? '@ _' : '_'),
+          h('div', { class: 'pad3' }, ['7', '8', '9', '4', '5', '6', '1', '2', '3', 'THRU', '0', '@', '+', '-', 'FULL', 'CLR', 'OUT', 'ENTER'].map(kb)),
+          h('div', { class: 'seg fc' }, h('button', { class: ed.fine ? 'sel' : '', onclick: () => { ed.fine = true; store.set('lx2.wheelFine', 1); schedule(); } }, 'FINE 1%'),
+            h('button', { class: ed.fine ? '' : 'sel', onclick: () => { ed.fine = false; store.set('lx2.wheelFine', 0); schedule(); } }, 'COARSE 5%')),
+          h('div', { class: 'whl' + (sel.length ? '' : ' off'), title: 'Drag up/down or left/right, or scroll, to trim the selection. Arrow keys work too.',
+            onpointerdown: ev => { if (!sel.length) return; ed.drag = true; wx = ev.clientX - ev.clientY; ev.currentTarget.setPointerCapture?.(ev.pointerId); },
+            onpointermove: ev => { if (wx == null || !ev.buttons) return; const p = ev.clientX - ev.clientY, n = Math.trunc((p - wx) / 8); if (n) { wx += n * 8; turn(ev.currentTarget, n); } },
+            onpointerup: () => { wx = null; },
+            onwheel: ev => { ev.preventDefault(); turn(ev.currentTarget, ev.deltaY < 0 ? 1 : -1); } }, knob, wv),
           h('div', { class: 'row' }, h('button', { disabled: !sel.length, onclick: () => { ed.gsel.clear(); ed.group = null; schedule(); } }, 'CLEAR SELECTION'),
             h('button', { onclick: () => { for (const e of list) ed.gsel.add(e.key); schedule(); } }, 'ALL'))));
     },
   };
+  // Grid keypad, Eos-style: [targets] @ [level] ENTER. Targets are tile numbers, "a THRU b", joined with + and taken out
+  // with −; with no targets the selection is used. FULL and OUT finish the command at once, as on Eos.
+  // Targets with no @ just select, as Eos selects channels. After @, "+ n" and "− n" trim up or down.
+  ed.fine = store.get('lx2.wheelFine') === '1';
+  function kpKey(t) {
+    const k = ed.kp ||= [];
+    ed.kpHit = { t, at: Date.now() }; setTimeout(schedule, 200);
+    const last = k[k.length - 1];
+    if (/^\d$/.test(t)) { if (/^\d+$/.test(last || '')) k[k.length - 1] = String(Number(last + t)).slice(0, 3); else k.push(t); }
+    else if (t === 'CLR') k.pop();
+    else if (t === 'CLRALL') k.length = 0;
+    else if (t === 'ENTER') runKp();
+    else if (t === 'FULL' || t === 'OUT') { const i = k.indexOf('@'); if (i < 0) k.push('@'); else k.length = i + 1; k.push(t); runKp(); }
+    else if (t !== last || /^\d/.test(t)) k.push(t);
+    schedule();
+  }
+  function runKp() {
+    const k = ed.kp || [], list = ed.glist || []; ed.kp = [];
+    if (!k.length) return;
+    const at = k.indexOf('@'), left = at < 0 ? k : k.slice(0, at), right = at < 0 ? [] : k.slice(at + 1);
+    let targets = new Set(list.filter(e => ed.gsel?.has(e.key)));
+    if (left.length) {
+      targets = new Set(); let op = '+';
+      for (let i = 0; i < left.length; i++) {
+        const t = left[i];
+        if (t === '+' || t === '-') { op = t; continue; }
+        if (!/^\d+$/.test(t)) continue;
+        let lo = +t, hi = +t;
+        if (left[i + 1] === 'THRU' && /^\d+$/.test(left[i + 2] || '')) { hi = +left[i + 2]; i += 2; }
+        for (const e of list) if (e.num >= Math.min(lo, hi) && e.num <= Math.max(lo, hi)) op === '+' ? targets.add(e) : targets.delete(e);
+      }
+    }
+    if (!targets.size) { lx.toast('NOTHING SELECTED', true); return; }
+    ed.gsel = new Set([...targets].map(e => e.key)); ed.group = [...targets][0].ids[0];
+    if (at < 0) return;
+    const r = right.join(' ');
+    const m = r.match(/^(FULL|OUT|[+-]?\s*\d+)$/);
+    if (!m) { lx.toast('LEVEL? TYPE @ 50, @ FULL OR @ + 10', true); return; }
+    for (const e of targets) eSet(e, r === 'FULL' ? 100 : r === 'OUT' ? 0 : /^[+-]/.test(r) ? clamp100(eLevel(e) + Number(r.replace(/\s/g, ''))) : clamp100(r));
+    lx.toast(`${targets.size} GROUP${targets.size > 1 ? 'S' : ''} @ ${r}`);
+  }
+  // The computer keyboard drives the grid keypad with Eos's own keyboard letters.
+  document.addEventListener('keydown', ev => {
+    if (lx.page !== 'edit' || lx.editLayout !== 'grid' || !ed.glist) return;
+    if (ev.target?.closest?.('input,select,textarea') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const k = ev.key;
+    const t = /^[0-9]$/.test(k) ? k : k === '@' || k === 'a' || k === 'A' ? '@' : k === 't' || k === 'T' ? 'THRU' : k === 'f' || k === 'F' ? 'FULL' : k === 'o' || k === 'O' ? 'OUT'
+      : k === '+' || k === '=' ? '+' : k === '-' || k === '_' ? '-' : k === 'Enter' ? 'ENTER' : k === 'Backspace' ? (ev.shiftKey ? 'CLRALL' : 'CLR') : k === 'Escape' ? 'CLRALL' : null;
+    if (t) { ev.preventDefault(); kpKey(t); return; }
+    const n = k === 'ArrowUp' || k === 'ArrowRight' ? 1 : k === 'ArrowDown' || k === 'ArrowLeft' ? -1 : 0;
+    if (n) { ev.preventDefault(); lx.gridTurn?.(n); }
+  });
   // Command line for layout B. Targets: row numbers, "a thru b", or words from a group name; "+" joins targets.
   function command(text, list) {
     const m = String(text).trim().match(/^(.+?)\s*(?:@|at)\s*(full|fl|out|[+-]?\d+)$/i);
@@ -412,8 +524,9 @@
               t.params.map(([pn, off, size]) => {
                 const k = `${f[2]}/${f[3] + off - 1}`;
                 const cur = lx.dmx(ed.def.channels[k] ?? 0);
+                const pc = lx.eosClass(cur, lx.dmx(ed.base.channels?.[k] ?? 0), lx.dmx(ed.prev?.channels?.[k] ?? 0));
                 return h('div', { class: 'p' }, h('span', {}, pn + (size > 1 ? ' (16b)' : '')),
-                  h('input', { type: 'number', min: 0, max: 255, value: cur, onchange: e => { const d = Math.max(0, Math.min(255, Number(e.target.value) || 0)); ed.def.channels[k] = Math.round(d / 2.55 * 100) / 100; ed.dirty = true; pushPreview(); schedule(); } }),
+                  h('input', { type: 'number', class: pc, min: 0, max: 255, value: cur, onchange: e => { const d = Math.max(0, Math.min(255, Number(e.target.value) || 0)); ed.def.channels[k] = Math.round(d / 2.55 * 100) / 100; ed.dirty = true; pushPreview(); schedule(); } }),
                   h('span', { class: 'mut' }, k));
               }));
           })) : h('div', { class: 'mut', style: { marginTop: '10px', fontSize: '11px' } }, 'SELECT A GROUP FOR FIXTURE PARAMETERS');
@@ -441,7 +554,7 @@
           looks.map(l => h('button', { class: ed.look === l.name ? 'sel' : '', onclick: () => loadLook(l.name).then(schedule) },
             h('span', {}, l.label), h('span', { class: 'mut' }, [S.look === l.name || S.stack?.includes(l.name) ? 'LIVE ' : '', l.layer ? l.layer.slice(0, 3).toUpperCase() + ' ' : '', l.recorded ? 'REC' : `v${l.version}`].join('')))))),
       h('div', { class: 'col' },
-        h('div', { class: 'hd' }, ed.look ? `${(lk?.label || ed.look).toUpperCase()}` : 'NEW LOOK', ed.dirty ? h('span', { class: 'tag prev' }, 'MODIFIED') : null,
+        h('div', { class: 'hd' }, ed.look ? `${(lk?.label || ed.look).toUpperCase()}` : 'NEW LOOK', h('span', { id: 'edmod', class: 'tag man', hidden: !ed.dirty, title: 'Manual data: changed here, not recorded yet' }, 'MANUAL'),
           ed.preview ? h('span', { class: 'tag prev' }, 'PREVIEW LIVE') : null,
           h('span', { class: 'r' }, `${Object.keys(ed.def.channels).length} ADDR · ${groups.length} GROUPS`)),
         h('div', { class: 'row', style: { marginBottom: '10px' } },
@@ -496,7 +609,7 @@
   function paintDmx() {
     const g = $('#dmx'); if (!g) return; const d = sa.data[sa.u]; if (!d) return;
     const cells = g.children;
-    for (let i = 0; i < 512; i++) { const v = d.a[i]; const c = cells[i]; c.lastChild.textContent = v ? v : ''; c.classList.toggle('on', v > 0); c.style.background = v ? `rgba(47,210,122,${0.08 + v / 255 * 0.5})` : ''; }
+    for (let i = 0; i < 512; i++) { const v = d.a[i]; const c = cells[i]; c.lastChild.textContent = v ? v : ''; c.className = lx.liveClass(`${sa.u}/${i + 1}`, v); c.style.setProperty('--a', v ? (0.12 + v / 255 * 0.5).toFixed(2) : 0); }
     const pi = $('#upri'); if (pi) pi.textContent = `PRIORITY ${d.pri ?? '—'}`;
   }
   lx.addPage('sacn', 'sACN', (root) => {

@@ -338,10 +338,19 @@ Each panel remembers its view; TILES is the default.
 one page), EDIT, sACN (live output per universe, every address labelled from the patch), SETUP (read only) and LOG.
 The first panel is still at `legacy.html`.
 
-EDIT has a LAYOUT switch for the group controls, remembered per panel: **A FADERS** (compact console faders in banks
-by area), **B ROWS** (numbered rows with a level bar, nudge keys and an Eos-style command line such as `3 @ 50`,
-`1 thru 4 @ full` or `keys @ +10`), **C GRID** (tiles by area with their fixture type; tap several, then set them
-from the keypad or the trim wheel) and **SLIDERS** (the first layout). Areas are TALENT, SET, FIXTURE TYPES, HOUSE
-and OTHER, guessed from the group's name unless the group sets `"area"` in the station file. Eos groups split across
-universes show as one control. Every layout shares per-fixture parameters in DMX values, preview, record, update,
-delete, history and rollback.
+EDIT has a LAYOUT switch for the group controls, remembered per panel: **FADERS** (the default: short up/down
+console faders in banks by area, level above, name below; the mouse wheel trims), **ROWS** (numbered rows with a level
+bar, nudge keys and an Eos-style command line such as `3 @ 50`, `1 thru 4 @ full` or `keys @ +10`) and **GRID**
+(numbered tiles by area with their fixture type, an Eos-style keypad and a level wheel). The grid keypad takes
+`[targets] @ [level] ENTER`, where targets are tile numbers, `a THRU b`, `+` and `−`; targets with no `@` just select,
+FULL and OUT finish at once, and `@ + 10` trims. The computer keyboard drives it with Eos's keyboard letters: digits,
+A or @, T for Thru, F for Full, O for Out, `=`/`+`, `-`, Enter, Backspace for Clear and Shift+Backspace or Esc to clear
+the line; the arrow keys turn the wheel. The wheel's knob turns and the levels move as it is dragged or scrolled, with
+a FINE (1% a click) and COARSE (5% a click) switch. Areas are TALENT, SET, FIXTURE TYPES, HOUSE and OTHER, guessed from
+the group's name unless the group sets `"area"` in the station file. Eos groups split across universes show as one
+control. Every layout shares per-fixture parameters in DMX values, preview, record, update, delete, history and
+rollback.
+
+Levels use ETC Eos data colours: red for manual (changed here, not recorded; the MANUAL tag shows it), blue for up and
+green for down against the previous look in the list, magenta for tracked (unchanged), grey for nothing there. The
+sACN view and the B STUDIOS cards colour live output the same way against the last value seen, lighter while moving.
