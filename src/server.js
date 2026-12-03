@@ -332,6 +332,9 @@ route('POST', '/api/setup/pin', async (q, p, b, req) => {
   return { ok: true, message: had ? 'PIN changed' : 'PIN set', ...(had ? {} : { programmer: true, session: newSession(), timeoutMin: progTimeoutMs / 60000 }) };
 });
 prog('GET', '/api/setup/:id/rig', (q, p) => engine.rigState(p.id));
+// sACN priority per universe (programmer only): {"priority": 11-190}, or null for the station file's.
+prog('GET', '/api/setup/universes', () => ({ ok: true, priorities: engine.universePriorities() }));
+prog('POST', '/api/setup/universe/:u/priority', (q, p, b) => submit({ op: 'universePriority', universe: Number(p.u), priority: b.priority ?? null, source: 'panel', by: 'Programmer' }));
 // What an edit would affect, without making it: the confirm dialogs ask this first.
 prog('POST', '/api/setup/:id/check/:action', (q, p, b) => engine.editRig(p.id, p.action, { ...(b.args || {}), check: true }));
 prog('POST', '/api/setup/:id/reset', (q, p, b) => submit({ op: 'rig', space: p.id, action: 'reset', args: {}, override: !!b.override, source: 'panel', by: 'Programmer' }));
@@ -360,6 +363,8 @@ route('POST', '/api/spaces/:id/link', (q, p, b) => submit({ op: 'link', space: p
 prog('POST', '/api/spaces/:id/looks/:look/save', (q, p, b) => submit(b.def
   ? { op: 'saveLook', space: p.id, look: p.look, def: b.def, note: b.note || '', by: by(b) }
   : { op: 'saveCurrent', space: p.id, look: p.look, label: b.label, note: b.note, by: by(b) }));
+// Playback priority and intensity merge for one look (programmer only): {"priority": 1-10, "intensity": "ltp"|"htp"}.
+prog('POST', '/api/spaces/:id/looks/:look/playback', (q, p, b) => submit({ op: 'lookPlayback', space: p.id, look: p.look, priority: b.priority, intensity: b.intensity, override: !!b.override, by: 'Programmer' }));
 prog('POST', '/api/spaces/:id/looks/:look/capture', (q, p, b) => {
   if (!receiver) throw new Error('sACN input is off');
   const frames = receiver.snapshot(engine.space(p.id).universes);

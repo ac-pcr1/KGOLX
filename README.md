@@ -73,7 +73,8 @@ copies that open on one view or Edit layout. Good for showing people; nothing le
 - **On-air lockout**: when a space is on air (closure 1, the `ONAIR` RossTalk command, or the panel), the panel and
   Stream Decks are refused. The switcher, GPIs, closures and the rundown still fire. The panel can override after a
   confirm; every override is logged.
-- **Work light** (panic): instant, sent at sACN priority 200 so it wins over everything. Release fades back to the
+- **Work light** (panic): instant, sent 50 above the universe's sACN priority (200 at the usual 150) so it wins over
+  everything. Release fades back to the
   look that was up.
 - **Timed shutoff**: each space has an idle time (Interview 90 min, Rooftop 60, Green Screen 120, FlashCams 4 h,
   Studio never). A warning shows 5 minutes before; "Keep on" resets it. Never while on air.
@@ -147,6 +148,30 @@ A new station is a new file: copy `config/stations/kfsn.json` to `config/station
 `<id>`, rename the controller, and edit its spaces and triggers. Run it with `--station=<id>`; `npm test` checks every
 station file in the folder, and `npm run demo` builds a demo page for it.
 
+## Priority
+
+Two kinds, as on a console: sACN priority decides between sources on the network, playback priority decides between
+looks inside KGOLX.
+
+- **sACN priority, per universe.** Each universe goes out at one priority, 150 unless set. A programmer sets it on
+  PATCH (the sACN PRIORITY bar under the universe), 11 to 190; STATION DEFAULT goes back to the station file's (the
+  highest `priority` of the spaces on that universe). It is saved with the rig and goes to the peer copy. Everything
+  else keeps its spacing from it: the work light (panic) goes out 50 higher, up to 200; the backup copy 10 lower; the
+  backup copy in panic 40 higher. So the leading controller always wins over the backup, and panic over both. Set a
+  universe below 100 to let another console (Eos at 100) take it over, or higher to keep KGOLX on top of one.
+- **Playback priority, per look (1 to 10, 5 normal).** Looks stack in the order they are fired, as on an Eos fader
+  stack. A look at a higher priority keeps every address it names, whatever is fired after it at a lower priority, until
+  a base look clears the stack. At equal priority the latest look wins (LTP), as before.
+- **Intensity merge, per look (LTP or HTP, LTP normal).** An HTP look's intensity merges with the looks at its
+  priority by the higher level; its colour and other parameters stay latest takes precedence.
+- **Where:** PLAYBACK under Setup lists every look in a space with its priority and HTP/LTP; each change saves a new
+  version of the look (so it rolls back with it) and follows the on-air edit lock. A look that isn't at the normal
+  settings shows it on its Studio tile (P8, HTP) and in EDIT.
+- **Submasters** aren't built yet; when they are they will default to HTP, as on Eos.
+
+API (programmer): `GET /api/setup/universes`, `POST /api/setup/universe/<u>/priority {"priority": 11-190 | null}`,
+`POST /api/spaces/<space>/looks/<look>/playback {"priority": 1-10, "intensity": "ltp" | "htp"}`. Both builds.
+
 ## Redundancy: two copies
 
 Run one copy on each of two machines:
@@ -156,9 +181,9 @@ node src/server.js --node=A --peer=http://LX-B:8080
 node src/server.js --node=B --peer=http://LX-A:8080
 ```
 
-- **One leads, one follows.** The leader runs every command and sends sACN at the space priority (150). The follower
+- **One leads, one follows.** The leader runs every command and sends sACN at each universe's priority (150 unless set). The follower
   copies the leader's whole state five times a second (looks, fades in progress, hits, on air, trims, sensor, saved
-  looks) and sends the same levels at 140, so a node that loses the leader's stream is already hearing the same look.
+  looks) and sends the same levels 10 lower (140), so a node that loses the leader's stream is already hearing the same look.
 - **Both hear every trigger.** Point switchers, GPI boxes and Companion at both copies (or at a shared address).
   The leader runs each RossTalk line or closure; the follower holds it until it sees the leader ran it, forwards it if
   the leader missed it, and runs it itself if it takes over first. Panel and Companion commands sent to the follower

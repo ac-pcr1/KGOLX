@@ -141,3 +141,36 @@ test('the stack and preview travel in the state snapshot', () => {
   assert.equal(b.ch(5), v(100));
   assert.equal(b.ch(1), v(80));
 });
+
+test('playback priority: a higher-priority look keeps its addresses, HTP looks take the higher intensity', () => {
+  const { e, adv, ch, st } = make();
+  // atg at priority 8: couch and set_am fired later at the normal 5 can't take 5 and 7 from it.
+  assert.equal(e.saveLook('main', 'atg', { ...e.lookDef('main', 'atg'), priority: 8 }).ok, true);
+  assert.equal(e.lookDef('main', 'atg').priority, 8);
+  e.fire('main', 'night'); e.fire('main', 'atg'); e.fire('main', 'set_am'); adv(10);
+  assert.equal(ch(5), v(100)); // atg holds it
+  assert.equal(ch(6), v(0));
+  assert.equal(ch(1), v(60)); // night's own addresses are untouched
+  // A higher look still wins over it; equal priority falls back to latest takes precedence.
+  e.saveLook('main', 'couch', { ...e.lookDef('main', 'couch'), channels: { '1/3': 40, '1/5': 30 }, priority: 9 });
+  e.fire('main', 'couch'); adv(10);
+  assert.equal(ch(5), v(30));
+  // A base look clears the stack, priorities and all.
+  e.fire('main', 'night'); adv(10);
+  assert.deepEqual(st().stack, ['night']);
+  assert.equal(ch(5), 0);
+  // HTP: set_am at the same priority as night merges intensity by the higher level.
+  e.saveLook('main', 'set_am', { ...e.lookDef('main', 'set_am'), channels: { '1/1': 30, '1/5': 80 }, intensity: 'htp' });
+  e.fire('main', 'set_am'); adv(10);
+  assert.equal(ch(1), v(60)); // night's 60 beats set_am's 30
+  assert.equal(ch(5), v(80));
+  e.saveLook('main', 'set_am', { ...e.lookDef('main', 'set_am'), intensity: 'ltp' });
+  e.fire('main', 'set_am'); adv(10);
+  assert.equal(ch(1), v(30)); // latest takes precedence again
+  assert.equal(e.lookDef('main', 'set_am').intensity, undefined); // the default isn't stored
+  assert.throws(() => e.saveLook('main', 'atg', { ...e.lookDef('main', 'atg'), priority: 11 }), /1 to 10/);
+  assert.throws(() => e.saveLook('main', 'atg', { ...e.lookDef('main', 'atg'), intensity: 'max' }), /ltp or htp/);
+  // Previewing a look on its own applies the same rules to the looks it brings with it.
+  e.saveLook('main', 'am', { ...e.lookDef('main', 'am'), priority: 7 });
+  assert.equal(e.renderLook('main', 'am')[1][4], v(40)); // am at 7 keeps 5 from set_am at 5
+});

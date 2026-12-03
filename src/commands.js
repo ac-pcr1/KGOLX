@@ -23,6 +23,7 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
     case 'sensorMode': return engine.setSensorMode(cmd.space, cmd.mode || {}, o);
     case 'keepOn': return engine.touch(cmd.space, o);
     case 'link': return engine.setLink(cmd.space, cmd.to || null, o);
+    case 'lookPlayback': return engine.setLookPlayback(cmd.space, cmd.look, { priority: cmd.priority, intensity: cmd.intensity }, { by: o.by });
     case 'saveLook': return engine.saveLook(cmd.space, cmd.look, cmd.def, { by: o.by, note: cmd.note || '' });
     case 'saveCurrent': return engine.saveCurrentAsLook(cmd.space, cmd.look, { by: o.by, label: cmd.label, note: cmd.note || 'Saved from current output' });
     case 'capture': {
@@ -33,6 +34,7 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
     case 'preview': return engine.setPreview(cmd.space, cmd.def || null, { ...o, fade: cmd.fade });
     case 'deleteLook': return engine.deleteLook(cmd.space, cmd.look, { by: o.by });
     case 'rollback': return engine.rollback(cmd.space, cmd.look, cmd.version, { by: o.by });
+    case 'universePriority': return engine.setUniversePriority(cmd.universe, cmd.priority ?? null, { by: o.by });
     case 'programmerPin': return engine.setProgrammerPin(cmd.access || null, { by: o.by });
     case 'rig': return engine.editRig(cmd.space, cmd.action, cmd.args || {}, { by: o.by, override: o.override });
     case 'chase': return engine.fireChase(cmd.space, cmd.chase, { ...o, loop: cmd.loop });

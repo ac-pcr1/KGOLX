@@ -604,7 +604,7 @@ impl Server {
                 ("POST", ["setup", "unlock" | "lock" | "pin"]) => false,
                 (_, ["setup", ..]) => true,
                 ("POST", ["spaces", _, "preview"]) => true,
-                ("POST", ["spaces", _, "looks", _, "save" | "capture" | "delete" | "rollback"]) => true,
+                ("POST", ["spaces", _, "looks", _, "save" | "capture" | "delete" | "rollback" | "playback"]) => true,
                 _ => false,
             };
             if prog_only && !programmer {
@@ -721,7 +721,9 @@ impl Server {
     fn setup_rig(&self, c: &Core, id: &str) -> Option<Value> {
         let sp = c.e.spaces.get(id)?;
         let src = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
-        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| json!({"name": n, "label": c.e.look_def(id, n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone())})).collect()).unwrap_or_default();
+        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()),
+            "layer": d.and_then(|d| d.layer.clone()), "base": d.and_then(|d| d.base).unwrap_or(false),
+            "priority": d.map(|d| d.playback_priority()).unwrap_or(5), "intensity": if d.map(|d| d.htp()).unwrap_or(false) { "htp" } else { "ltp" }}) }).collect()).unwrap_or_default();
         let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| {
             let fx: Vec<Value> = sp.group_fx.get(g).map(|l| l.iter().map(|i| json!(sp.rig.fixtures[*i].ch)).collect()).unwrap_or_default();
             let cfg = sp.cfg.groups.get(g);
@@ -739,7 +741,8 @@ impl Server {
         Some(json!({"space": id, "name": sp.cfg.name, "others": others, "edited": c.e.rig_state.contains_key(id), "editedAt": src.get("at"), "editedBy": src.get("by"),
             "fixtures": src.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": src.get("fixtureTypes").cloned().unwrap_or(json!({})),
             "groups": groups, "palettes": src.get("palettes").cloned().unwrap_or(json!({})), "paletteKinds": ["ip", "cp", "pr"],
-            "profiles": src.get("fixtureTypes").cloned().unwrap_or(json!({})), "looks": looks, "readOnly": true}))
+            "profiles": src.get("fixtureTypes").cloned().unwrap_or(json!({})), "looks": looks, "lookPriorityDefault": 5,
+            "priorities": Value::Object(c.e.universe_priorities()), "readOnly": true}))
     }
 
     fn route(&self, method: &str, seg: &[&str], req: &Request, b: &Value) -> Option<Out> {
@@ -797,6 +800,8 @@ impl Server {
             // Setup (programmer). This build reads the patch, groups and palettes; editing them is in the Node build.
             ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": true, "pinSet": lock(&self.core).e.programmer_access().is_some(), "timeoutMin": self.prog_timeout_ms / 60000.0})),
             ("GET", ["setup", id, "rig"]) => { let c = lock(&self.core); match self.setup_rig(&c, id) { Some(r) => ok(r), None => return Some(Err(format!("Unknown space: {}", id))) } }
+            ("GET", ["setup", "universes"]) => ok(json!({"ok": true, "priorities": Value::Object(lock(&self.core).e.universe_priorities())})),
+            ("POST", ["setup", "universe", u, "priority"]) => return sub(json!({"op": "universePriority", "universe": u.parse::<i64>().unwrap_or(0), "priority": b["priority"], "source": "panel", "by": "Programmer"})),
             ("POST", ["setup", _, ..]) => ok(json!({"ok": false, "message": "Patch, group and palette editing runs on the Node build of the controller. This Rust build plays them but can't edit them yet."})),
 
             ("POST", ["spaces", id, "fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", json!(id)), ("look", b["look"].clone()), ("fade", b["fade"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
@@ -823,6 +828,12 @@ impl Server {
             } else {
                 cmd(vec![("op", json!("saveCurrent")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("note", b["note"].clone()), ("by", by("panel"))])
             }),
+            ("POST", ["spaces", id, "looks", lk, "playback"]) => {
+                let mut c = json!({"op": "lookPlayback", "space": id, "look": lk, "by": "Programmer"});
+                if let Some(p) = b.get("priority") { c["priority"] = p.clone(); }
+                if let Some(i) = b.get("intensity") { c["intensity"] = i.clone(); }
+                return sub(c);
+            }
             ("POST", ["spaces", id, "looks", lk, "capture"]) => {
                 let Some(rx) = &self.receiver else { return Some(Err("sACN input is off".into())) };
                 let us = { let c = lock(&self.core); match c.e.space(id) { Ok(s) => s.universes.clone(), Err(e) => return Some(Err(e)) } };

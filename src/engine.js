@@ -3,7 +3,7 @@
 // Pure JavaScript with no Node imports, so the same file runs in the browser demo.
 
 import { checkStation, resolvePanel } from './station.js';
-import { editRig, groupFixtures, applyPalettes, keyFixtures, fixtureUsage, expand, PALETTE_KINDS } from './rig.js';
+import { editRig, groupFixtures, applyPalettes, keyFixtures, fixtureUsage, expand, PALETTE_KINDS, intensityAddrs, footprintAddrs } from './rig.js';
 
 export const SOURCES_ALLOWED_ON_AIR = new Set(['rosstalk', 'gpi', 'cc', 'closure', 'rundown', 'shutoff', 'system']);
 
@@ -25,6 +25,11 @@ export function parseChannels(spec) {
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const round1 = v => Math.round(v * 10) / 10;
+// Playback priority per look, 1 to 10 as on Eos; 5 unless set. Intensity merges latest-takes-precedence
+// unless the look says htp. Submasters, when they come, are meant to default to htp.
+export const LOOK_PRIORITY_DEFAULT = 5;
+export const lookPriority = d => (Number.isInteger(d?.priority) ? d.priority : LOOK_PRIORITY_DEFAULT);
+export const lookMerge = d => (d?.intensity === 'htp' ? 'htp' : 'ltp');
 
 // Piecewise-linear on log10(lux + 1), so dusk and night get most of the resolution.
 export function luxToLevel(curve, lux) {
@@ -59,7 +64,7 @@ export class Engine {
     this.onRig = opts.onRig || (() => {});
     this.library = opts.library || {}; // extra fixture profiles (config/fixtures), shown as UNCONFIRMED
     this.rig = structuredClone(opts.rigState || {});
-    // Redundancy: 'leader' sends at the space priority, 'follower' at the backup priority, 'syncing' sends nothing.
+    // Redundancy: 'leader' sends at each universe's priority, 'follower' 10 lower (see universePriority), 'syncing' nothing.
     this.outputRole = opts.outputRole || 'leader';
     this.passive = false; // a follower mirrors the leader: no sensor or shutoff decisions of its own
     this.looksTag = '';      // fingerprint of the saved looks, so a peer knows when to resend them
@@ -268,7 +273,7 @@ export class Engine {
     if (!def) throw new Error(`Unknown look: ${name}`);
     const out = this._render(S, null);
     const names = [name, ...(S.cfg.ltp ? def.then || [] : [])];
-    for (const n of names) { const d = this.lookDef(S.id, n); if (d) this._applyDef(S, d, out); }
+    this._mergeLooks(S, names.map(n => this.lookDef(S.id, n)), out);
     const w = S.cfg.workLights, grp = w && w.inLooks === 'off' ? S.groups[w.group] : null;
     if (grp && !names.some(n => n === 'work' || this.lookDef(S.id, n)?.workLights)) for (const c of grp.ch) out[grp.u][c - 1] = 0;
     return Object.fromEntries(Object.entries(out).map(([u, a]) => [u, Uint8Array.from(a, Math.round)]));
@@ -295,10 +300,60 @@ export class Engine {
 
   // Latest takes precedence, as an Eos fader stack: each look writes only the addresses it names,
   // so a scenic look fired after a talent look changes the set and leaves the talent light alone.
+  // Playback priority comes first, as on Eos: a look at a higher priority keeps the addresses it names
+  // until a base look clears the stack, whatever fires after it at a lower priority.
   _renderStack(S) {
     const out = this._render(S, null);
-    for (const name of S.stack) { const d = this._liveDef(S, name); if (d) this._applyDef(S, d, out); }
+    this._mergeLooks(S, S.stack.map(name => this._liveDef(S, name)), out);
     return out;
+  }
+  // Merge looks, oldest first, into out. Per address the highest priority wins; at equal priority the
+  // later look wins (LTP), except that a look marked intensity: 'htp' takes the higher of its intensity
+  // and what is already there. Looks all at the defaults take the plain path, so output is as before.
+  _mergeLooks(S, defs, out) {
+    defs = defs.filter(Boolean);
+    if (defs.every(d => lookPriority(d) === LOOK_PRIORITY_DEFAULT && lookMerge(d) === 'ltp')) {
+      for (const d of defs) this._applyDef(S, d, out);
+      return out;
+    }
+    const owner = {}, ni = this._nonIntensity(S);
+    const own = u => owner[u] ||= new Uint8Array(512);
+    for (const d of defs) {
+      const p = lookPriority(d), htp = lookMerge(d) === 'htp';
+      // Render the look over a copy of what is there (so palettes that scale levels see them), and over -1
+      // everywhere to find which addresses it actually names.
+      for (const key of Object.keys(d.channels || {})) { const u = Number(key.split('/')[0]); if (!out[u]) out[u] = new Float32Array(512); }
+      const val = {}, mark = {};
+      for (const u of Object.keys(out)) { val[u] = Float32Array.from(out[u]); mark[u] = new Float32Array(512).fill(-1); }
+      this._applyDef(S, d, val);
+      this._applyDef(S, d, mark);
+      for (const u of Object.keys(mark)) {
+        const m = mark[u], v = val[u], o = out[u], w = own(u);
+        for (let i = 0; i < 512; i++) {
+          if (m[i] === -1) continue;
+          const x = v[i];
+          if (p > w[i]) { o[i] = x; w[i] = p; }
+          else if (p === w[i]) o[i] = htp && !ni.has(`${u}/${i}`) ? Math.max(o[i], x) : x;
+        }
+      }
+    }
+    return out;
+  }
+  // Addresses that are not intensity: a patched fixture's colour, focus and other parameters, plus the
+  // colour-temperature group. HTP looks merge intensity only; everything else stays latest takes precedence.
+  _nonIntensity(S) {
+    const c = S._ni, cct = S.cfg.cct && S.groups[S.cfg.cct.group];
+    if (c && c.fixtures === S.cfg.fixtures && c.types === S.cfg.fixtureTypes && c.cct === cct) return c.set;
+    const set = new Set(), types = S.cfg.fixtureTypes || {};
+    for (const f of S.cfg.fixtures || []) {
+      const t = types[f[1]];
+      if (!t) continue;
+      const mine = new Set(intensityAddrs(f, t));
+      for (const a of footprintAddrs(f, t)) if (!mine.has(a)) set.add(`${f[2]}/${a - 1}`);
+    }
+    if (cct) for (const ch of cct.ch) set.add(`${cct.u}/${ch - 1}`);
+    S._ni = { fixtures: S.cfg.fixtures, types: S.cfg.fixtureTypes, cct, set };
+    return set;
   }
   _push(S, name) {
     const def = this.lookDef(S.id, name);
@@ -493,8 +548,10 @@ export class Engine {
       fixtures: rig.fixtures, fixtureTypes: rig.fixtureTypes, groups: Object.fromEntries(Object.entries(rig.groups).map(([g, d]) => [g, { ...d, ...usedBy[g] }])),
       palettes: rig.palettes, paletteKinds: PALETTE_KINDS,
       profiles: { ...Object.fromEntries(Object.entries(this.library).map(([id, t]) => [id, { ...t, library: true }])), ...rig.fixtureTypes },
-      looks: Object.entries(looks).map(([n, d]) => ({ name: n, label: d?.label || n })),
+      looks: Object.entries(looks).map(([n, d]) => ({ name: n, label: d?.label || n, layer: d?.layer || null, base: !!d?.base, priority: lookPriority(d), intensity: lookMerge(d) })),
+      lookPriorityDefault: LOOK_PRIORITY_DEFAULT,
       // other spaces' fixtures, so the patch grid shows what is already taken on a shared universe
+      priorities: this.universePriorities(),
       others: [...this.spaces.values()].filter(o => o !== S).flatMap(o => (o.cfg.fixtures || []).map(f => ({ space: o.cfg.name, ch: f[0], u: f[2], addr: f[3], n: Math.max(1, Number(o.cfg.fixtureTypes?.[f[1]]?.footprint) || 1), label: f[4] || '' }))),
     };
   }
@@ -661,7 +718,11 @@ export class Engine {
     const prev = rec.current ? this.lookDef(spaceId, name) : null;
     const was = rec.current;
     const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
-    for (const k of ['layer', 'base', 'then', 'workLights']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
+    for (const k of ['layer', 'base', 'then', 'workLights', 'priority', 'intensity']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
+    if (clean.priority != null && !(Number.isInteger(clean.priority) && clean.priority >= 1 && clean.priority <= 10)) throw new Error('Look priority is a whole number from 1 to 10 (5 is normal)');
+    if (clean.intensity != null && !['ltp', 'htp'].includes(clean.intensity)) throw new Error('Look intensity is ltp or htp');
+    if (clean.priority === LOOK_PRIORITY_DEFAULT) delete clean.priority;
+    if (clean.intensity === 'ltp') delete clean.intensity;
     if (def.palettes && Object.keys(def.palettes).length) clean.palettes = def.palettes;
     rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
     rec.current = v;
@@ -679,6 +740,21 @@ export class Engine {
     delete S.held[name];
     if (live) this._retarget(S, 1);
     return { ok: true, version: v };
+  }
+  // A look's playback priority (1-10, 5 normal) and intensity merge (ltp or htp), from Setup. Saved as a new
+  // version of the look, so it rolls back with the look and follows the on-air edit lock like any other save.
+  setLookPlayback(spaceId, name, { priority, intensity } = {}, { by = 'Programmer' } = {}) {
+    const def = this.lookDef(spaceId, name);
+    if (!def) throw new Error(`Unknown look: ${name}`);
+    const next = { ...structuredClone(def) };
+    if (priority !== undefined) next.priority = priority == null ? LOOK_PRIORITY_DEFAULT : Number(priority);
+    if (intensity !== undefined) next.intensity = intensity == null ? 'ltp' : String(intensity).toLowerCase();
+    if (next.priority != null && !(Number.isInteger(next.priority) && next.priority >= 1 && next.priority <= 10)) throw new Error('Look priority is a whole number from 1 to 10 (5 is normal)');
+    if (next.intensity != null && !['ltp', 'htp'].includes(next.intensity)) throw new Error('Look intensity is ltp or htp');
+    if (lookPriority(next) === lookPriority(def) && lookMerge(next) === lookMerge(def)) return { ok: true, unchanged: true, priority: lookPriority(def), intensity: lookMerge(def) };
+    const note = `Playback priority ${lookPriority(next)}, intensity ${lookMerge(next).toUpperCase()}`;
+    const r = this.saveLook(spaceId, name, next, { by, note });
+    return { ...r, priority: lookPriority(next), intensity: lookMerge(next), message: r.message || `${def.label || name}: ${note.toLowerCase().replace(/^p/, 'P')}` };
   }
   // Save what the space is putting out right now as a look (channel levels)
   saveCurrentAsLook(spaceId, name, opts = {}) {
@@ -814,20 +890,71 @@ export class Engine {
   }
 
   // ---------- output ----------
-  // Universe -> {data: Uint8Array(512), priority}. Spaces sharing a universe merge highest-takes-precedence.
+  // ---------- sACN priority, per universe ----------
+  // Each universe goes out at one priority, set by the programmer in Setup (rig._universes, saved in rig.json and
+  // copied to the peer) or else the station file's (the highest space priority on it, normally 150). Panic and the
+  // backup copy move with it, keeping the station file's spacing: at 150 the leader sends 150, a panic 200, the
+  // backup copy 140 (190 in panic); set a universe to 120 and they become 120, 170, 110 and 160. So the main
+  // controller always wins over the backup, and a panic over both, on every universe.
+  _basePriority(u) {
+    let best = 0;
+    for (const S of this.spaces.values()) if (S.universes.includes(Number(u))) best = Math.max(best, S.cfg.priority ?? 150);
+    return best || 150;
+  }
+  universePriority(u) {
+    const set = this.rig._universes?.[String(u)]?.priority;
+    const base = Number.isInteger(set) ? set : this._basePriority(u);
+    const sacn = this.ctl.sacn || {};
+    const lift = (sacn.panicPriority ?? 200) - 150, drop = 150 - (sacn.backupPriority ?? 140);
+    const clamp = v => Math.max(1, Math.min(200, v));
+    return { priority: base, set: Number.isInteger(set), stationDefault: this._basePriority(u), panic: clamp(base + lift), backup: clamp(base - drop), backupPanic: clamp(base + lift - drop) };
+  }
+  universePriorities() {
+    const us = new Set([...this.spaces.values()].flatMap(S => S.universes));
+    for (const u of Object.keys(this.rig._universes || {})) us.add(Number(u));
+    return Object.fromEntries([...us].sort((a, b) => a - b).map(u => [u, this.universePriority(u)]));
+  }
+  // Programmer only (Setup). priority null puts the universe back to the station file's.
+  setUniversePriority(u, priority, { by = 'Programmer' } = {}) {
+    u = Number(u);
+    if (!Number.isInteger(u) || u < 1 || u > 63999) throw new Error('Universe is 1 to 63999');
+    const before = this.universePriority(u).priority;
+    const all = { ...(this.rig._universes || {}) };
+    if (priority == null || priority === '') delete all[u];
+    else {
+      const p = Number(priority);
+      if (!Number.isInteger(p) || p < 11 || p > 190) throw new Error('Priority is 11 to 190, so the backup copy (10 lower) and a panic (50 higher, up to 200) still fit');
+      all[u] = { priority: p };
+    }
+    if (Object.keys(all).length) this.rig._universes = all; else delete this.rig._universes;
+    const now = this.universePriority(u);
+    this._updateLooksTag();
+    this.persistRig(this.rig);
+    this.log('setup', { by, message: `Universe ${u} sACN priority ${before} to ${now.priority}${now.set ? '' : ' (station file)'}` });
+    this.onRig(null);
+    this.onChange('priority');
+    return { ok: true, universe: u, ...now, message: `Universe ${u} now sends at ${now.priority} (panic ${now.panic}, backup ${now.backup})` };
+  }
+
+  // ---------- output ----------
+  // Universe -> {data: Uint8Array(512), priority}. Spaces sharing a universe merge highest-takes-precedence; the
+  // universe's priority, or its panic priority if any space on it is in panic.
   outputs() {
     const out = {};
     if (this.outputRole === 'syncing') return out;
     const follower = this.outputRole === 'follower';
-    const panicPri = this.ctl.sacn?.panicPriority ?? 200;
+    const pri = {};
     for (const S of this.spaces.values()) {
-      const pri = follower ? (S.panic ? panicPri - 10 : (this.ctl.sacn?.backupPriority ?? 140)) : (S.panic ? panicPri : S.cfg.priority ?? 150);
       for (const u of S.universes) {
         const o = out[u] ||= { data: new Uint8Array(512), priority: 0 };
         const c = S.cur[u];
         for (let i = 0; i < 512; i++) { const v = Math.round(c[i]); if (v > o.data[i]) o.data[i] = v; }
-        o.priority = Math.max(o.priority, pri);
+        if (S.panic) (pri[u] ||= {}).panic = true;
       }
+    }
+    for (const u of Object.keys(out)) {
+      const p = this.universePriority(u), panic = pri[u]?.panic;
+      out[u].priority = follower ? (panic ? p.backupPanic : p.backup) : (panic ? p.panic : p.priority);
     }
     return out;
   }
@@ -923,7 +1050,7 @@ export class Engine {
           hits: S.cfg.hits ? S.cfg.hits.filter(n => S.cfg.chases?.[n]).map(n => ({ name: n, label: S.cfg.chases[n].label || n, loop: !!S.cfg.chases[n].loop, runSec: S.cfg.chases[n].loop ? null : S.cfg.chases[n].runSec ?? 20, steps: S.cfg.chases[n].steps.length })) : null,
           chase: S.chase ? { name: S.chase.name, label: S.cfg.chases?.[S.chase.name]?.label || S.chase.name, step: S.chase.step + 1, steps: S.cfg.chases?.[S.chase.name]?.steps.length || 0,
             loop: S.chase.loop, remainingSec: S.chase.endsAt == null ? null : Math.max(0, Math.round((S.chase.endsAt - now) / 1000)), returnTo: S.chase.prevLook } : null,
-          looks: Object.entries(this.looks[S.id]).map(([name, rec]) => ({ name, label: this.lookDef(S.id, name).label || name, layer: this.lookDef(S.id, name).layer || null, version: rec.current, versions: rec.versions.length, recorded: !(S.cfg.looks && name in S.cfg.looks) })),
+          looks: Object.entries(this.looks[S.id]).map(([name, rec]) => { const d = this.lookDef(S.id, name); return { name, label: d.label || name, layer: d.layer || null, priority: lookPriority(d), intensity: lookMerge(d), version: rec.current, versions: rec.versions.length, recorded: !(S.cfg.looks && name in S.cfg.looks) }; }),
         };
       }),
     };

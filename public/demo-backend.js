@@ -36,6 +36,8 @@ export function createDemoBackend(config, library = {}) {
     // Setup (programmer): the demo page is always in programmer mode, so these need no key here.
     ['GET', /^\/api\/setup\/whoami$/, () => ({ ok: true, programmer: true, enabled: true, pinSet: true, demo: true })],
     ['POST', /^\/api\/setup\/(lock|unlock|pin)$/, () => ({ ok: true, programmer: true, message: 'The demo has no PIN' })],
+    ['GET', /^\/api\/setup\/universes$/, () => ({ ok: true, priorities: engine.universePriorities() })],
+    ['POST', /^\/api\/setup\/universe\/(\d+)\/priority$/, (b, m) => engine.setUniversePriority(Number(m[1]), b.priority ?? null, { by: 'Programmer' })],
     ['GET', /^\/api\/setup\/([^/]+)\/rig$/, (b, m) => engine.rigState(m[1])],
     ['POST', /^\/api\/setup\/([^/]+)\/check\/([^/]+)$/, (b, m) => engine.editRig(m[1], m[2], { ...(b.args || {}), check: true })],
     ['POST', /^\/api\/setup\/([^/]+)\/reset$/, (b, m) => engine.editRig(m[1], 'reset', {}, { by: 'programmer', override: !!b.override })],
@@ -56,6 +58,7 @@ export function createDemoBackend(config, library = {}) {
     ['POST', /^\/api\/spaces\/([^/]+)\/sensor$/, (b, m) => engine.sensorReading(m[1], b.lux)],
     ['POST', /^\/api\/spaces\/([^/]+)\/sensor-mode$/, (b, m) => engine.setSensorMode(m[1], b, P(b))],
     ['POST', /^\/api\/spaces\/([^/]+)\/keep-on$/, (b, m) => engine.touch(m[1], P(b))],
+    ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/playback$/, (b, m) => engine.setLookPlayback(m[1], m[2], { priority: b.priority, intensity: b.intensity }, { by: 'Programmer' })],
     ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/save$/, (b, m) => b.def ? engine.saveLook(m[1], m[2], b.def, { by: 'panel', note: b.note || '' }) : engine.saveCurrentAsLook(m[1], m[2], { by: 'panel', note: b.note || 'Saved from current output' })],
     ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/capture$/, () => ({ ok: false, message: 'Capture from Eos needs the real controller on the lighting network' })],
     ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/rollback$/, (b, m) => engine.rollback(m[1], m[2], b.version, P(b))],

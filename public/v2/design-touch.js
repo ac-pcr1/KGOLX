@@ -7,7 +7,7 @@
     .tch{padding:12px 14px;display:grid;grid-template-columns:minmax(0,1fr) 270px;gap:14px}
     .tch .rows{display:grid;gap:14px;align-content:start}
     .tch .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
-    .tch .tile{height:86px;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;text-align:left;padding:10px;font:700 15px var(--mono);letter-spacing:.04em;background:var(--p2);border-radius:8px}
+    .tch .tile{position:relative;height:86px;display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;text-align:left;padding:10px;font:700 15px var(--mono);letter-spacing:.04em;background:var(--p2);border-radius:8px}
     .tch .tile small{font:500 10px var(--mono);color:var(--dim);letter-spacing:.08em}
     .tch .tile.live{background:#10291b;border-color:var(--live);box-shadow:inset 0 0 0 2px var(--live)}
     .tch .tile.live small{color:var(--live)}
@@ -24,9 +24,10 @@
     .tch .bs .bk{display:flex;flex-wrap:wrap;gap:4px}
     .tch .bs .bk button{font:11px var(--mono);padding:7px 8px}
     .tch .bs .bk button.cur{border-color:var(--live);color:var(--live)}
+    .tch .tile i.pb{position:absolute;top:6px;right:8px;font:10px var(--mono);font-style:normal;color:var(--warn);opacity:.85}
     .locked .tch .rows .tile,.locked .tch .side .bo{opacity:.5}
   `));
-  const tile = (S, name, sub, cls, onclick) => h('button', { class: `tile ${cls}`, onclick }, lx.label(S, name).toUpperCase(), h('small', {}, sub));
+  const tile = (S, name, sub, cls, onclick) => { const pb = lx.pbTag(S, name); return h('button', { class: `tile ${cls}`, onclick }, lx.label(S, name).toUpperCase(), pb ? h('i', { class: 'pb', title: 'Playback priority / intensity merge' }, pb) : null, h('small', {}, sub)); };
   lx.designs.touch = (root) => {
     const S = lx.studio;
     const sec = S.sections || { dayparts: 'TALENT', specials: 'SCENIC' };

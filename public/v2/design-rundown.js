@@ -97,7 +97,7 @@
             h('button', { onclick: () => cue({ step: -1 }) }, 'BACK'),
             h('button', { onclick: () => cue({ step: 1 }) }, 'SKIP')),
           h('div', { class: 'hd' }, (S.sections?.specials || 'SCENIC'), h('span', { class: 'r' }, 'OVERLAY')),
-          h('div', { class: 'ov' }, (S.specials || []).map(n => h('button', { class: lx.isLive(S, n) ? 'live' : '', onclick: () => lx.fire(S.id, n) }, lx.label(S, n).toUpperCase()))),
+          h('div', { class: 'ov' }, (S.specials || []).map(n => { const pb = lx.pbTag(S, n); return h('button', { class: lx.isLive(S, n) ? 'live' : '', onclick: () => lx.fire(S.id, n) }, lx.label(S, n).toUpperCase() + (pb ? ` · ${pb}` : '')); })),
           h('div', { class: 'hd', style: { marginTop: '14px' } }, 'B STUDIOS', h('span', { class: 'r' }, editing ? '+ ADDS TO RUNDOWN' : 'ON REQUEST')),
           B().map(Sp => h('div', { class: 'bs' },
             h('div', { class: 'n' }, Sp.name.toUpperCase(), Sp.onAir ? h('span', { class: 'tag air' }, 'AIR') : null,

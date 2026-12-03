@@ -67,6 +67,8 @@ pub fn exec(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
         "rollback" => engine.rollback(space, st(cmd, "look"), to_num(cmd.get("version").unwrap_or(&Value::Null)), &o.by),
         "chase" => engine.fire_chase(space, st(cmd, "chase"), &o, opt_bool(cmd, "loop")),
         "stopChase" => engine.stop_chase(space, &o, "stopped"),
+        "universePriority" => engine.set_universe_priority(cmd["universe"].as_i64().unwrap_or(0), cmd.get("priority").and_then(|v| v.as_i64()), &o.by),
+        "lookPlayback" => engine.set_look_playback(space, st(cmd, "look"), cmd.get("priority"), cmd.get("intensity"), &o.by),
         "programmerPin" => engine.set_programmer_pin(cmd.get("access").filter(|v| !v.is_null()), &o.by),
         "rosstalk" => handle_rosstalk(engine, triggers, st(cmd, "text"), &o.by).unwrap_or_else(|| Ok(json!({"ok": false, "message": "Empty RossTalk line"}))),
         "closure" => {

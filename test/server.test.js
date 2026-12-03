@@ -285,6 +285,19 @@ test('Setup is programmer only: the server refuses patch, look editing and confi
   await post('/api/setup/main/createGroup', { label: 'Log test', by: 'someone' });
   assert.ok((await get('/api/log?n=10', null)).some(e => e.type === 'rig' && e.by === 'Programmer'));
   await post('/api/setup/main/reset', {});
+  // look playback priority and per-universe sACN priority are programmer only too
+  assert.equal(await status('/api/spaces/interview/looks/standard/playback', 'POST'), 403);
+  assert.equal(await status('/api/setup/universe/1/priority', 'POST'), 403);
+  const pb = await post('/api/spaces/interview/looks/standard/playback', { priority: 8, intensity: 'htp' });
+  assert.equal(pb.ok, true); assert.equal(pb.priority, 8); assert.equal(pb.intensity, 'htp');
+  const lk = (await get('/api/state', null)).spaces.find(x => x.id === 'interview').looks.find(l => l.name === 'standard');
+  assert.equal(lk.priority, 8); assert.equal(lk.intensity, 'htp');
+  assert.equal((await post('/api/spaces/interview/looks/standard/playback', { priority: 12 })).ok, false);
+  await post('/api/spaces/interview/looks/standard/playback', { priority: 5, intensity: 'ltp' });
+  const up = await post('/api/setup/universe/1/priority', { priority: 120 });
+  assert.equal(up.ok, true); assert.equal(up.priority, 120); assert.equal(up.panic, 170);
+  assert.equal((await get('/api/setup/universes')).priorities['1'].priority, 120);
+  await post('/api/setup/universe/1/priority', { priority: null });
 });
 
 test('Patch, groups and palettes: edits reach the output, the saved rig and the KGO 3D link', async () => {

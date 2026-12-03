@@ -1,6 +1,6 @@
 // KGOLX panel v2: the programmer's Setup screens. PATCH (fixtures: channel, universe/address, mode, label),
 // GROUPS (saved fixture selections) and PALETTES (intensity, colour and preset values, applied to groups in
-// Edit). These pages exist only in programmer mode (see core.js); the controller refuses their API without the
+// Edit) and PLAYBACK (each look's priority and HTP/LTP intensity). These pages exist only in programmer mode (see core.js); the controller refuses their API without the
 // programmer PIN. Every change is saved on the controller (rig.json), goes to the peer copy, and is sent to the
 // KGO 3D link; RESET TO SHOW FILE goes back to the station file's patch.
 (() => {
@@ -233,6 +233,20 @@
     const ubar = h('div', { class: 'row', style: { marginBottom: '8px', flexWrap: 'wrap' } },
       h('div', { class: 'seg' }, h('span', { class: 'mut' }, 'UNIVERSE'), us.map(u => h('button', { class: u === Number(su.pu) ? 'sel' : '', onclick: () => { su.pu = u; P.from = ''; P.addrs = []; su.psel = null; redo(); } }, String(u)))), newU,
       h('span', { class: 'r mut', style: { marginLeft: 'auto', font: '11px var(--mono)' } }, `${512 - freeCount} USED · ${freeCount} FREE`));
+    // sACN priority for this universe: one number per universe; panic and the backup copy follow it.
+    const up = su.rig.priorities?.[su.pu] || { priority: 150, set: false, stationDefault: 150, panic: 200, backup: 140, backupPanic: 190 };
+    const priIn = h('input', { type: 'number', min: 11, max: 190, value: up.priority, style: { width: '64px' }, title: 'sACN priority for every address on this universe (11 to 190)' });
+    const setPri = async (priority) => {
+      const what = priority == null ? `PUT UNIVERSE ${su.pu} BACK TO THE STATION FILE'S PRIORITY (${up.stationDefault})?` : `SEND UNIVERSE ${su.pu} AT sACN PRIORITY ${priority}? THE NODES TAKE IT AT ONCE; ANOTHER SOURCE ON THIS UNIVERSE AT A HIGHER PRIORITY WILL WIN OVER IT.`;
+      if (!(await lx.confirm(what, 'SET', false))) return;
+      const r = await backend.call('POST', `/api/setup/universe/${su.pu}/priority`, { priority });
+      if (r && r.ok !== false) { lx.toast((r.message || 'PRIORITY SET').toUpperCase()); await load(); redo(); } else lx.toast((r?.message || 'NOT SET').toUpperCase(), true);
+    };
+    const priBar = h('div', { class: 'pri' },
+      h('span', { class: 'mut' }, 'sACN PRIORITY'), priIn,
+      h('button', { onclick: () => { const v = Number(priIn.value); if (v !== up.priority || !up.set) setPri(v); } }, 'SET'),
+      up.set ? h('button', { title: `Station file: ${up.stationDefault}`, onclick: () => setPri(null) }, 'STATION DEFAULT') : h('span', { class: 'tag' }, 'STATION FILE'),
+      h('span', { class: 'mut' }, `PANIC ${up.panic} · BACKUP ${up.backup} (${up.backupPanic} IN PANIC)`));
     const need = P.mode === 'flow' && P.together ? pl.k * pl.n + (pl.k - 1) * (pl.gap || 0) : pl.n;
     const gapRow = h('div', { class: 'gaps' }, h('span', { class: 'mut' }, 'FREE:'), gl.length ? gl.map(([a, b]) => h('button', { class: prof(P.type) && b - a + 1 < need ? 'na' : '', title: `${b - a + 1} free addresses`, onclick: () => { if (P.mode === 'pick') { P.addrs = []; P.next = 0; const k = Math.max(1, Number(P.count) || 1); for (let i = 0; i < k && a + (i + 1) * pl.n - 1 <= b; i++) P.addrs[i] = a + i * pl.n; } else P.from = a; redo(); } }, `${a}${b > a ? `-${b}` : ''}`, h('small', {}, ` ${b - a + 1}`))) : h('span', { class: 'mut' }, 'NONE'));
 
@@ -282,7 +296,7 @@
     const flt = h('input', { placeholder: 'filter: channel, label, mode, 2/101, group', value: su.filter, style: { width: '320px' }, oninput: e => { su.filter = e.target.value; su.showAll = false; count.textContent = `${fixtureRows(tbody)}`; } });
     const view = su.pview || 'grid';
     const left = view === 'grid'
-      ? h('div', { class: 'panel' }, ubar, grid, gapRow)
+      ? h('div', { class: 'panel' }, ubar, priBar, grid, gapRow)
       : h('div', { class: 'panel' }, h('div', { class: 'hd' }, 'FIXTURES', count), h('div', { class: 'row', style: { marginBottom: '8px' } }, flt),
         h('div', { class: 'scroll' }, h('table', { class: 't' }, h('thead', {}, h('tr', {}, ['CH', 'LABEL', 'MODE', 'U/ADDR', 'GROUPS', ''].map(x => h('th', {}, x)))), tbody)));
     const selF = su.psel != null && su.rig.fixtures.find(f => f[0] === su.psel);
@@ -419,5 +433,46 @@
             list.map(([id, p]) => { const sw = su.kind !== 'ip' ? swatch(p) : null; return h('button', { class: su.pal === id ? 'sel' : '', title: p.label, onclick: () => { su.pal = id; su.pform = null; su.ver++; lx.render(); } },
               h('b', {}, `${short(su.kind)} ${id}`), h('span', {}, p.label || ''), sw ? h('i', { class: 'sw', style: { background: sw } }) : p.level != null ? h('span', {}, `${p.level}%`) : null); }))),
         editor)));
+  });
+
+  // ---------- PLAYBACK ----------
+  // Each look's playback priority (1-10, 5 normal, as an Eos cue list) and intensity merge. When looks stack, a
+  // look at a higher priority keeps the addresses it names whatever fires after it at a lower one, until a base
+  // look clears the stack; at equal priority the latest look wins (LTP), or, for an HTP look, the higher intensity.
+  lx.addPage('playback', 'PLAYBACK', (root) => {
+    ensure();
+    if (!su.rig) return wait(root);
+    if (!fresh(root, 'playback')) return;
+    const looks = (su.rig.looks || []).filter(l => l.name !== 'off');
+    const sp = spaces().find(s => s.id === su.space);
+    const setPb = async (l, body) => {
+      const r = await lx.act(`/api/spaces/${su.space}/looks/${l.name}/playback`, body);
+      if (r && r.ok !== false && !r.refused) { lx.toast((r.held ? 'SAVED · ON AIR, TAKES EFFECT WHEN FIRED AGAIN' : `${l.label} · P${r.priority} ${String(r.intensity).toUpperCase()}`).toUpperCase()); await load(); }
+    };
+    const row = l => {
+      const pr = h('select', { onchange: e => setPb(l, { priority: Number(e.target.value) }) },
+        Array.from({ length: 10 }, (_, i) => i + 1).map(n => h('option', { value: n, selected: n === l.priority }, n === 5 ? '5 · NORMAL' : String(n))));
+      const seg = h('div', { class: 'seg' }, [['ltp', 'LTP'], ['htp', 'HTP']].map(([k, t]) =>
+        h('button', { class: l.intensity === k ? 'sel' : '', onclick: () => l.intensity !== k && setPb(l, { intensity: k }) }, t)));
+      const odd = l.priority !== 5 || l.intensity === 'htp';
+      return h('tr', {}, h('td', {}, l.label, odd ? h('span', { class: 'tag warn', style: { marginLeft: '6px' } }, lx.pbTag({ looks: [l] }, l.name)) : null),
+        h('td', { class: 'dim' }, l.base ? 'BASE' : (l.layer || '').toUpperCase()), h('td', {}, pr), h('td', {}, seg),
+        h('td', { class: 'act' }, odd ? h('button', { onclick: () => setPb(l, { priority: 5, intensity: 'ltp' }) }, 'NORMAL') : null));
+    };
+    root.replaceChildren(h('div', { class: 'pad' },
+      spaceBar([]),
+      h('div', { class: 'setup' },
+        h('div', { class: 'panel' }, h('div', { class: 'hd' }, 'LOOKS', h('span', { class: 'r' }, String(looks.length))),
+          h('div', { class: 'scroll' }, h('table', { class: 't' },
+            h('thead', {}, h('tr', {}, ['LOOK', 'LAYER', 'PRIORITY', 'INTENSITY', ''].map(x => h('th', {}, x)))),
+            h('tbody', {}, looks.map(row))))),
+        h('div', { class: 'panel' }, h('div', { class: 'hd' }, 'HOW LOOKS MERGE'),
+          h('div', { class: 'note' }, sp && !sp.stack ? 'This space plays one look at a time, so priority only matters when it gets layered looks.' : 'Looks stack in the order they are fired, as on an Eos fader stack.'),
+          h('ul', { class: 'note' },
+            h('li', {}, 'PRIORITY 1 TO 10, 5 IS NORMAL. A higher-priority look keeps every address it names, whatever is fired after it at a lower priority. A base look still clears the stack.'),
+            h('li', {}, 'At equal priority the latest look wins (LTP), as today.'),
+            h('li', {}, 'HTP: the look\'s intensity merges with the looks at its priority by the higher level. Colour and other parameters stay latest takes precedence.'),
+            h('li', {}, 'Submasters are not built yet. When they are, they will default to HTP.'),
+            h('li', {}, 'Each change saves a new version of the look, so it rolls back with it. On air, output keeps the old version until the look is fired again.'))))));
   });
 })();

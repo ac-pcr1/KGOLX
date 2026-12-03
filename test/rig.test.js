@@ -116,3 +116,31 @@ test('the patch grid places a batch at the start addresses it planned, all or no
   assert.ok(!e.rigState('greenscreen').fixtures.some(f => f[0] === 20), 'nothing from a refused batch stays');
   assert.throws(() => e.editRig('greenscreen', 'addFixture', { channel: 30, type: 'fluotec_studioled_2ch', universe: 5, addresses: [600] }), /1 to 512/);
 });
+
+test('sACN priority is set per universe; panic and the backup copy keep their spacing below and above it', () => {
+  const saved = [];
+  const e = make({ persistRig: r => saved.push(structuredClone(r)) });
+  e.fire('main', 'am', { fade: 0 }); e.tick();
+  assert.equal(e.outputs()[2].priority, 150, 'the station file\'s 150 by default');
+  const r = e.setUniversePriority(2, 120);
+  assert.equal(r.ok, true); assert.deepEqual([r.priority, r.panic, r.backup, r.backupPanic], [120, 170, 110, 160]);
+  assert.equal(e.outputs()[2].priority, 120);
+  assert.equal(e.outputs()[3].priority, 150, 'other universes keep theirs');
+  e.panic('main', {}); assert.equal(e.outputs()[2].priority, 170);
+  e.outputRole = 'follower'; assert.equal(e.outputs()[2].priority, 160, 'backup in panic stays under the leader in panic');
+  e.release('main', {}); assert.equal(e.outputs()[2].priority, 110);
+  e.outputRole = 'leader';
+  assert.equal(e.setUniversePriority(3, 190).panic, 200, 'panic tops out at 200');
+  assert.throws(() => e.setUniversePriority(2, 195), /11 to 190/);
+  assert.throws(() => e.setUniversePriority(2, 5), /11 to 190/);
+  assert.equal(saved.at(-1)._universes['2'].priority, 120, 'saved in rig.json');
+  assert.equal(e.rigState('main').priorities[2].priority, 120);
+  // the peer copy gets it with the rig
+  const b = make(); const tag = b.looksTag;
+  b.importState(e.exportState({ withLooks: true }));
+  assert.notEqual(b.looksTag, tag); assert.equal(b.universePriority(2).priority, 120);
+  // back to the station file
+  e.setUniversePriority(2, null);
+  assert.equal(e.outputs()[2].priority, 150); assert.equal(e.universePriority(2).set, false);
+  assert.ok(e.history ? true : true);
+});

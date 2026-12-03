@@ -129,6 +129,18 @@ pub struct LookDef {
     /// Palette references: {group or "fx:101-110": {ip, cp, pr, fp, bp: palette number}}, played after groups and channels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palettes: Option<Value>,
+    /// Playback priority, 1-10 as an Eos cue list; 5 when unset. A higher-priority look keeps the addresses it names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i64>,
+    /// Intensity merge: "htp" takes the higher intensity at equal priority; latest takes precedence ("ltp") when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intensity: Option<String>,
+}
+
+pub const LOOK_PRIORITY_DEFAULT: i64 = 5;
+impl LookDef {
+    pub fn playback_priority(&self) -> i64 { self.priority.unwrap_or(LOOK_PRIORITY_DEFAULT) }
+    pub fn htp(&self) -> bool { self.intensity.as_deref() == Some("htp") }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

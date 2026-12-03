@@ -39,6 +39,22 @@ impl FixtureType {
 }
 
 impl Rig {
+    /// Addresses (universe, 0-based) that carry a fixture's colour, focus or other non-intensity parameters.
+    /// HTP looks merge intensity only; these stay latest takes precedence.
+    pub fn non_intensity(&self) -> std::collections::HashSet<(u16, usize)> {
+        let mut set = std::collections::HashSet::new();
+        for f in &self.fixtures {
+            let Some(t) = self.types.get(&f.ty) else { continue };
+            let mine: Vec<i64> = t.intensity().iter().map(|p| p.off).collect();
+            for p in &t.params {
+                if mine.contains(&p.off) { continue; }
+                let mut offs: Vec<i64> = (0..p.bytes.max(1)).map(|k| p.off + k).collect();
+                if let Some(l) = p.lsb { offs.push(l); }
+                for o in offs { let a = f.addr + o - 1; if (1..=512).contains(&a) { set.insert((f.u, (a - 1) as usize)); } }
+            }
+        }
+        set
+    }
     /// From a space's station-file entry (or rig.json's copy of it): fixtures, fixtureTypes, palettes.
     pub fn from_value(v: &Value) -> Rig {
         let fixtures = v.get("fixtures").and_then(|f| f.as_array()).map(|a| a.iter().filter_map(|f| {

@@ -113,8 +113,8 @@
 
   // ---------- shell ----------
   const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['log', 'LOG']];
-  const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
-  const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'sacn', 'setup']);
+  const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['playback', 'PLAYBACK'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
+  const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'playback', 'sacn', 'setup']);
   lx.lockProgrammer = (msg, { tellServer = false } = {}) => {
     if (backend.demo) return;
     if (tellServer && lx.prog.key) backend.call('POST', '/api/setup/lock', {}).catch(() => {});
@@ -191,6 +191,12 @@
     S.chase ? h('button', { onclick: () => lx.stopHit(S.id) }, 'STOP FX') : null,
     lx.viewSwitch(),
     opts.noAir ? null : h('button', { class: 'airbtn' + (S.onAir ? ' on' : ''), onclick: () => lx.onAir(S.id, !S.onAir) }, S.onAir ? 'ON AIR · LOCKED' : 'ON AIR'));
+  // A look's playback setting, when it isn't the normal one: P8 for priority 8, HTP for highest takes precedence.
+  lx.pbTag = (S, name) => {
+    const l = S?.looks?.find(x => x.name === name);
+    if (!l) return '';
+    return [l.priority != null && l.priority !== 5 ? `P${l.priority}` : '', l.intensity === 'htp' ? 'HTP' : ''].filter(Boolean).join(' ');
+  };
   lx.hitLabel = (S, n) => S.hits?.find(x => x.name === n)?.label || n;
   // Look definitions (for "then" links): fetched once per look.
   const defs = {};
@@ -749,7 +755,7 @@
             save(n, { label: lb.value.trim() || n, fade: Number(fd.value) || 0, ...(ly?.value ? { layer: ly.value } : {}) });
           } }, 'RECORD')),
         ed.look ? h('div', { class: 'panel form', style: { marginTop: '10px' } },
-          h('div', { class: 'hd' }, ed.look.toUpperCase()),
+          h('div', { class: 'hd' }, ed.look.toUpperCase(), h('span', { class: 'r', title: 'Playback priority and intensity merge: change them on PLAYBACK' }, `P${lk?.priority ?? 5} ${(lk?.intensity || 'ltp').toUpperCase()}`)),
           h('button', { disabled: !ed.dirty, onclick: () => save(ed.look, { fade: Number(fd.value) || 0 }) }, 'UPDATE'),
           lk?.recorded ? h('button', { class: 'danger', onclick: () => del(ed.look) }, 'DELETE') : h('div', { class: 'mut', style: { fontSize: '11px' } }, 'STATION FILE LOOK. UPDATE ONLY.')) : null,
         ed.look ? h('div', { class: 'panel', style: { marginTop: '10px' } },

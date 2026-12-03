@@ -249,3 +249,5 @@ dialog .m ul{margin:8px 0 0 18px;padding:0;font:12px var(--mono);max-height:240p
 @media (max-width:1100px){.setup.patch{grid-template-columns:1fr}}
 .keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
 .keypad button{padding:14px 0;font:600 18px var(--mono)}
+.pri{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 8px;font:11px var(--mono)}
+.pri input{padding:3px 5px;font:600 12px var(--mono)} .pri button{padding:4px 8px;font:11px var(--mono)}

@@ -1,7 +1,7 @@
 //! Core engine: looks, fades, on-air lockout, work light (panic), timed shutoff, rooftop sensor,
 //! green screen trims, color temperature, versioned looks with rollback, chases (the main studio's hits),
 //! and whole-state snapshots for the peer copy. A line-for-line port of src/engine.js.
-use crate::config::{ChaseDef, Config, Controller, LookDef, SpaceCfg};
+use crate::config::{ChaseDef, Config, Controller, LookDef, SpaceCfg, LOOK_PRIORITY_DEFAULT};
 use crate::util::{clamp, iso, js_round, num, round1};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -410,7 +410,8 @@ impl Engine {
         let mut out = self.render(s, None, true);
         let mut names = vec![name.to_string()];
         if s.cfg.ltp { names.extend(def.then.clone().unwrap_or_default()); }
-        for n in &names { if let Some(d) = self.look_def(id, n) { self.apply_def(s, d, &mut out, true, true); } }
+        let defs: Vec<&LookDef> = names.iter().filter_map(|n| self.look_def(id, n)).collect();
+        self.merge_looks(s, &defs, &mut out);
         if let Some(w) = &s.cfg.work_lights {
             let wants = names.iter().any(|n| n == "work" || self.look_def(id, n).and_then(|d| d.work_lights) == Some(true));
             if w.in_looks.as_deref().unwrap_or("off") == "off" && !wants {
@@ -445,10 +446,39 @@ impl Engine {
         self.render(s, def, true)
     }
     /// Latest takes precedence, as an Eos fader stack: each look writes only the addresses it names.
+    /// Playback priority comes first, as on Eos: a higher-priority look keeps the addresses it names until a base look clears the stack.
     fn render_stack(&self, s: &Space) -> Frames {
         let mut out = self.render(s, None, true);
-        for n in &s.stack { if let Some(d) = self.live_def(s, n) { self.apply_def(s, d, &mut out, true, true); } }
+        let defs: Vec<&LookDef> = s.stack.iter().filter_map(|n| self.live_def(s, n)).collect();
+        self.merge_looks(s, &defs, &mut out);
         out
+    }
+    /// Merge looks, oldest first. Per address the highest priority wins; at equal priority the later look wins,
+    /// except an HTP look takes the higher of its intensity and what is there. All-default looks take the plain path.
+    fn merge_looks(&self, s: &Space, defs: &[&LookDef], out: &mut Frames) {
+        if defs.iter().all(|d| d.playback_priority() == LOOK_PRIORITY_DEFAULT && !d.htp()) {
+            for d in defs { self.apply_def(s, d, out, true, true); }
+            return;
+        }
+        let ni = s.rig.non_intensity();
+        let mut own: BTreeMap<u16, Vec<i64>> = BTreeMap::new();
+        for d in defs {
+            let (p, htp) = (d.playback_priority(), d.htp());
+            // render over a copy of what is there, and over -1 everywhere to find the addresses it names
+            let mut val = out.clone();
+            let mut mark: Frames = out.keys().map(|u| (*u, vec![-1f32; 512])).collect();
+            self.apply_def(s, d, &mut val, true, true);
+            self.apply_def(s, d, &mut mark, true, true);
+            for (u, m) in &mark {
+                let (Some(v), Some(o)) = (val.get(u), out.get_mut(u)) else { continue };
+                let w = own.entry(*u).or_insert_with(|| vec![0; 512]);
+                for i in 0..512 {
+                    if m[i] == -1.0 { continue; }
+                    if p > w[i] { o[i] = v[i]; w[i] = p; }
+                    else if p == w[i] { o[i] = if htp && !ni.contains(&(*u, i)) && Self::is_intensity(s, *u, i) { o[i].max(v[i]) } else { v[i] }; }
+                }
+            }
+        }
     }
     fn push_stack(&mut self, id: &str, name: &str) {
         let Some(def) = self.look_def(id, name).cloned() else { return };
@@ -760,7 +790,11 @@ impl Engine {
             then: def.then.clone().or(prev.as_ref().and_then(|p| p.then.clone())),
             work_lights: def.work_lights.or(prev.as_ref().and_then(|p| p.work_lights)),
             palettes: def.palettes.clone().filter(|p| p.as_object().map(|o| !o.is_empty()).unwrap_or(false)),
+            priority: def.priority.or(prev.as_ref().and_then(|p| p.priority)).filter(|p| *p != LOOK_PRIORITY_DEFAULT),
+            intensity: def.intensity.clone().or(prev.as_ref().and_then(|p| p.intensity.clone())).filter(|i| i != "ltp"),
         };
+        if let Some(p) = def.priority { if !(1..=10).contains(&p) { return Err("Look priority is a whole number from 1 to 10 (5 is normal)".into()); } }
+        if let Some(i) = &def.intensity { if i != "ltp" && i != "htp" { return Err("Look intensity is ltp or htp".into()); } }
         let rec = self.looks.get_mut(id).unwrap().entry(name.to_string()).or_insert(LookRec { current: 0, versions: vec![] });
         let v = rec.versions.last().map(|x| x.v).unwrap_or(0) + 1;
         rec.versions.push(Version { v, at: iso(now), by: by.into(), note: note.into(), def: clean });
@@ -1021,18 +1055,81 @@ impl Engine {
         let mut out: BTreeMap<u16, OutUniverse> = BTreeMap::new();
         if self.output_role == "syncing" { return out; }
         let follower = self.output_role == "follower";
-        let panic_pri = self.ctl.sacn.panic_priority.unwrap_or(200);
-        let backup = self.ctl.sacn.backup_priority.unwrap_or(140);
+        let mut panic_on: std::collections::BTreeSet<u16> = Default::default();
         for s in self.spaces.values() {
-            let pri = if follower { if s.panic { panic_pri.saturating_sub(10) } else { backup } } else if s.panic { panic_pri } else { s.cfg.priority.unwrap_or(150) };
             for u in &s.universes {
                 let o = out.entry(*u).or_insert(OutUniverse { data: [0; 512], priority: 0 });
                 let c = &s.cur[u];
                 for i in 0..512 { let v = js_round(c[i] as f64).clamp(0.0, 255.0) as u8; if v > o.data[i] { o.data[i] = v; } }
-                o.priority = o.priority.max(pri);
+                if s.panic { panic_on.insert(*u); }
             }
         }
+        // sACN priority per universe: the programmer's setting, else the station file's; panic and the backup copy follow it.
+        for (u, o) in out.iter_mut() {
+            let p = self.universe_priority(*u);
+            let panic = panic_on.contains(u);
+            let key = match (follower, panic) { (false, false) => "priority", (false, true) => "panic", (true, false) => "backup", (true, true) => "backupPanic" };
+            o.priority = p[key].as_u64().unwrap_or(150) as u8;
+        }
         out
+    }
+
+    fn base_priority(&self, u: u16) -> i64 {
+        let best = self.spaces.values().filter(|s| s.universes.contains(&u)).map(|s| s.cfg.priority.unwrap_or(150) as i64).max().unwrap_or(0);
+        if best == 0 { 150 } else { best }
+    }
+    /// A universe's sACN priority and what panic and the backup copy put out: the same spacing as the station's
+    /// panicPriority (200) and backupPriority (140) keep from 150.
+    pub fn universe_priority(&self, u: u16) -> Value {
+        let set = self.rig_state.get("_universes").and_then(|m| m.get(u.to_string())).and_then(|x| x.get("priority")).and_then(|x| x.as_i64());
+        let station = self.base_priority(u);
+        let base = set.unwrap_or(station);
+        let lift = self.ctl.sacn.panic_priority.unwrap_or(200) as i64 - 150;
+        let drop = 150 - self.ctl.sacn.backup_priority.unwrap_or(140) as i64;
+        let c = |v: i64| v.clamp(1, 200);
+        json!({"priority": base, "set": set.is_some(), "stationDefault": station, "panic": c(base + lift), "backup": c(base - drop), "backupPanic": c(base + lift - drop)})
+    }
+    pub fn universe_priorities(&self) -> Map<String, Value> {
+        let mut us: std::collections::BTreeSet<u16> = self.spaces.values().flat_map(|s| s.universes.iter().copied()).collect();
+        if let Some(m) = self.rig_state.get("_universes").and_then(|m| m.as_object()) { for k in m.keys() { if let Ok(u) = k.parse() { us.insert(u); } } }
+        us.into_iter().map(|u| (u.to_string(), self.universe_priority(u))).collect()
+    }
+    pub fn set_universe_priority(&mut self, u: i64, priority: Option<i64>, by: &str) -> R {
+        if !(1..=63999).contains(&u) { return Err("Universe is 1 to 63999".into()); }
+        if let Some(p) = priority { if !(11..=190).contains(&p) { return Err("Priority is 11 to 190, so the backup copy (10 lower) and a panic (50 higher, up to 200) still fit".into()); } }
+        let u = u as u16;
+        let before = self.universe_priority(u)["priority"].clone();
+        let m = self.rig_state.entry("_universes").or_insert_with(|| json!({}));
+        if let Some(o) = m.as_object_mut() {
+            match priority { Some(p) => { o.insert(u.to_string(), json!({"priority": p})); } None => { o.remove(&u.to_string()); } }
+            if o.is_empty() { self.rig_state.remove("_universes"); }
+        }
+        let now = self.universe_priority(u);
+        self.update_looks_tag();
+        self.rig_dirty = true;
+        self.changed = true;
+        let tail = if now["set"].as_bool() == Some(true) { "" } else { " (station file)" };
+        let message = format!("Universe {u} sACN priority {before} to {}{tail}", now["priority"]);
+        self.log("setup", json!({"by": by, "message": message}));
+        let mut r = json!({"ok": true, "universe": u, "message": message});
+        if let (Some(ro), Some(no)) = (r.as_object_mut(), now.as_object()) { for (k, v) in no { ro.insert(k.clone(), v.clone()); } }
+        Ok(r)
+    }
+    /// A look's playback priority (1-10, 5 normal) and intensity merge, from Setup: saved as a new version of the look.
+    pub fn set_look_playback(&mut self, id: &str, name: &str, priority: Option<&Value>, intensity: Option<&Value>, by: &str) -> R {
+        let def = self.look_def(id, name).cloned().ok_or_else(|| format!("Unknown look: {name}"))?;
+        let mut next = def.clone();
+        match priority { Some(Value::Null) => next.priority = Some(LOOK_PRIORITY_DEFAULT), Some(v) => next.priority = Some(v.as_i64().filter(|x| (1..=10).contains(x)).ok_or("Look priority is a whole number from 1 to 10 (5 is normal)")?), None => {} }
+        match intensity { Some(Value::Null) => next.intensity = Some("ltp".into()), Some(v) => next.intensity = Some(v.as_str().unwrap_or("").to_lowercase()), None => {} }
+        if let Some(i) = &next.intensity { if i != "ltp" && i != "htp" { return Err("Look intensity is ltp or htp".into()); } }
+        let (p, i) = (next.playback_priority(), if next.htp() { "htp" } else { "ltp" });
+        if p == def.playback_priority() && next.htp() == def.htp() {
+            return Ok(json!({"ok": true, "unchanged": true, "priority": p, "intensity": i}));
+        }
+        let note = format!("Playback priority {p}, intensity {}", i.to_uppercase());
+        let mut r = self.save_look(id, name, &next, by, &note)?;
+        r["priority"] = json!(p); r["intensity"] = json!(i);
+        Ok(r)
     }
 
     /// Group levels in percent for each space: what a visualizer needs.
@@ -1088,6 +1185,8 @@ impl Engine {
                 "looks": self.looks[&s.id].iter().map(|(name, rec)| json!({"name": name,
                     "label": self.look_def(&s.id, name).and_then(|d| d.label.clone()).unwrap_or_else(|| name.clone()),
                     "layer": self.look_def(&s.id, name).and_then(|d| d.layer.clone()),
+                    "priority": self.look_def(&s.id, name).map(|d| d.playback_priority()).unwrap_or(LOOK_PRIORITY_DEFAULT),
+                    "intensity": if self.look_def(&s.id, name).map(|d| d.htp()).unwrap_or(false) { "htp" } else { "ltp" },
                     "version": rec.current, "versions": rec.versions.len(), "recorded": !s.cfg.looks.contains_key(name)})).collect::<Vec<_>>(),
             })
         }).collect();

@@ -222,3 +222,58 @@ fn work_light_button_brings_work_lights_up_and_release_takes_them_off() {
     t.adv(20000.0);
     assert_eq!(wl(&t), vec![0, 0, 0]);
 }
+
+#[test]
+fn playback_priority_keeps_addresses_and_htp_takes_the_higher_intensity() {
+    let mut t = T::with(layers());
+    let with = |t: &T, n: &str, extra: Value| -> LookDef { let mut d = serde_json::to_value(t.e.look_def("main", n).unwrap()).unwrap(); for (k, x) in extra.as_object().unwrap() { d[k] = x.clone(); } def(d) };
+    let d = with(&t, "atg", json!({"priority": 8}));
+    t.e.save_look("main", "atg", &d, "api", "").unwrap();
+    assert_eq!(t.e.look_def("main", "atg").unwrap().priority, Some(8));
+    for n in ["night", "atg", "set_am"] { t.e.fire("main", n, &o(), None).unwrap(); }
+    t.adv(10.0);
+    assert_eq!(t.ch(1, 5), v(100.0));
+    assert_eq!(t.ch(1, 6), 0);
+    assert_eq!(t.ch(1, 1), v(60.0));
+    let d = with(&t, "couch", json!({"channels": {"1/3": 40, "1/5": 30}, "priority": 9}));
+    t.e.save_look("main", "couch", &d, "api", "").unwrap();
+    t.e.fire("main", "couch", &o(), None).unwrap(); t.adv(10.0);
+    assert_eq!(t.ch(1, 5), v(30.0));
+    t.e.fire("main", "night", &o(), None).unwrap(); t.adv(10.0);
+    assert_eq!(space(&t)["stack"], json!(["night"]));
+    assert_eq!(t.ch(1, 5), 0);
+    let d = with(&t, "set_am", json!({"channels": {"1/1": 30, "1/5": 80}, "intensity": "htp"}));
+    t.e.save_look("main", "set_am", &d, "api", "").unwrap();
+    t.e.fire("main", "set_am", &o(), None).unwrap(); t.adv(10.0);
+    assert_eq!(t.ch(1, 1), v(60.0));
+    assert_eq!(t.ch(1, 5), v(80.0));
+    let r = t.e.set_look_playback("main", "set_am", None, Some(&json!("ltp")), "Programmer").unwrap();
+    assert_eq!(r["intensity"], json!("ltp"));
+    t.e.fire("main", "set_am", &o(), None).unwrap(); t.adv(10.0);
+    assert_eq!(t.ch(1, 1), v(30.0));
+    assert_eq!(t.e.look_def("main", "set_am").unwrap().intensity, None);
+    let looks = space(&t)["looks"].clone();
+    assert_eq!(looks.as_array().unwrap().iter().find(|l| l["name"] == "atg").unwrap()["priority"], json!(8));
+    let d = with(&t, "atg", json!({"priority": 11}));
+    assert!(t.e.save_look("main", "atg", &d, "api", "").unwrap_err().contains("1 to 10"));
+    assert!(t.e.set_look_playback("main", "atg", None, Some(&json!("max")), "x").unwrap_err().contains("ltp or htp"));
+    t.e.set_look_playback("main", "am", Some(&json!(7)), None, "x").unwrap();
+    assert_eq!(t.e.render_look("main", "am").unwrap()[&1][4], v(40.0));
+}
+
+#[test]
+fn sacn_priority_is_set_per_universe_and_panic_and_backup_follow_it() {
+    let mut t = T::with(layers());
+    assert_eq!(t.e.outputs()[&1].priority, 150);
+    let r = t.e.set_universe_priority(1, Some(120), "Programmer").unwrap();
+    assert_eq!((r["priority"].clone(), r["panic"].clone(), r["backup"].clone(), r["backupPanic"].clone()), (json!(120), json!(170), json!(110), json!(160)));
+    assert_eq!(t.e.outputs()[&1].priority, 120);
+    assert!(t.e.set_universe_priority(1, Some(195), "x").is_err());
+    assert!(t.e.set_universe_priority(1, Some(5), "x").is_err());
+    t.e.set_universe_priority(1, Some(190), "x").unwrap();
+    assert_eq!(t.e.universe_priority(1)["panic"], json!(200));
+    assert_eq!(t.e.rig_state["_universes"]["1"]["priority"], json!(190));
+    t.e.set_universe_priority(1, None, "x").unwrap();
+    assert_eq!(t.e.universe_priority(1)["priority"], json!(150));
+    assert!(t.e.rig_state.get("_universes").is_none());
+}
