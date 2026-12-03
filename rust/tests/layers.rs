@@ -68,12 +68,77 @@ fn preview_shows_the_edit_live_and_firing_ends_it() {
 }
 
 #[test]
-fn preview_is_refused_on_air_without_override() {
+fn on_air_edit_lock_refuses_preview_even_with_override_and_going_on_air_ends_one() {
     let mut t = T::with(layers());
-    t.e.set_on_air("main", true, &o()).unwrap();
+    t.e.fire("main", "am", &o(), None).unwrap(); t.adv(5000.0);
     let d = def(json!({"channels": {"1/1": 25}}));
-    assert_eq!(t.e.set_preview("main", Some(&d), &Opts::new("panel"), None).unwrap()["refused"], json!("on-air lockout"));
-    assert_eq!(t.e.set_preview("main", Some(&d), &Opts::new("panel").with_override(true), None).unwrap()["ok"], json!(true));
+    t.e.set_preview("main", Some(&d), &o(), Some(0.0)).unwrap(); t.adv(10.0);
+    assert_eq!(t.ch(1, 1), v(25.0));
+    t.e.set_on_air("main", true, &o()).unwrap(); t.adv(1000.0);
+    assert_eq!(space(&t)["preview"], json!(false));
+    assert_eq!(t.ch(1, 1), v(80.0));
+    assert_eq!(t.e.set_preview("main", Some(&d), &Opts::new("panel"), None).unwrap()["refused"], json!("on-air edit lock"));
+    assert_eq!(t.e.set_preview("main", Some(&d), &Opts::new("panel").with_override(true), None).unwrap()["ok"], json!(false));
+}
+
+#[test]
+fn on_air_edit_lock_holds_the_old_version_until_fired() {
+    let mut t = T::with(layers());
+    t.e.fire("main", "am", &o(), None).unwrap(); t.adv(5000.0);
+    t.e.set_on_air("main", true, &o()).unwrap();
+    let mut d = t.e.look_def("main", "am").unwrap().clone();
+    let mut chans = serde_json::to_value(&d).unwrap()["channels"].clone();
+    if !chans.is_object() { chans = json!({}); }
+    chans["1/1"] = json!(20);
+    d = def({ let mut x = serde_json::to_value(&d).unwrap(); x["channels"] = chans.clone(); x });
+    let r = t.e.save_look("main", "am", &d, "panel", "").unwrap();
+    assert_eq!(r["held"], json!(true));
+    t.adv(3000.0);
+    assert_eq!(t.ch(1, 1), v(80.0));
+    assert_eq!(space(&t)["held"], json!([{"look": "am", "onOutput": 1, "saved": 2}]));
+    let mut b = T::with(layers());
+    b.e.import_state(&t.e.export_state(true), true); b.adv(10.0);
+    assert_eq!(space(&b)["held"].as_array().unwrap().len(), 1);
+    let f = t.e.fire("main", "am", &Opts::new("rosstalk"), None).unwrap();
+    assert_eq!(f["version"], json!(2));
+    assert!(f["fade"].as_f64().is_some());
+    t.adv(5000.0);
+    assert_eq!(t.ch(1, 1), v(20.0));
+    assert_eq!(space(&t)["held"], json!([]));
+    t.e.set_on_air("main", false, &o()).unwrap();
+    chans["1/1"] = json!(30);
+    let d2 = def({ let mut x = serde_json::to_value(&d).unwrap(); x["channels"] = chans; x });
+    t.e.save_look("main", "am", &d2, "panel", "").unwrap(); t.adv(3000.0);
+    assert_eq!(t.ch(1, 1), v(30.0));
+    let h = t.e.history("main", "am").unwrap();
+    assert_eq!(h["versions"][0]["version"], json!(1));
+    assert_eq!(h["versions"][0]["v"], json!(1));
+}
+
+#[test]
+fn shared_rundown_go_fires_next_and_moves_on() {
+    let mut t = T::with(layers());
+    let rd = |t: &T| t.e.state()["rundown"].clone();
+    assert_eq!(rd(&t)["rows"].as_array().unwrap().iter().map(|r| r["look"].clone()).collect::<Vec<_>>(), vec![json!("am"), json!("night")]);
+    assert_eq!(rd(&t)["custom"], json!(false));
+    let g = t.e.rundown_go(None, &Opts::new("panel")).unwrap();
+    assert_eq!(g["ok"], json!(true)); assert_eq!(space(&t)["look"], json!("am")); assert_eq!(rd(&t)["next"], json!(1));
+    t.e.set_rundown(Some(&json!([{"space": "main", "look": "am"}, {"space": "main", "look": "atg"}])), "panel").unwrap();
+    assert_eq!(rd(&t)["custom"], json!(true));
+    assert!(t.e.set_rundown(Some(&json!([{"space": "main", "look": "nope"}])), "panel").unwrap_err().contains("Unknown cue"));
+    assert_eq!(t.e.rundown_cue(Some(2.0), 0.0).unwrap()["next"], json!(2));
+    t.e.set_on_air("main", true, &o()).unwrap();
+    assert_eq!(t.e.rundown_go(None, &Opts::new("panel")).unwrap()["refused"], json!("on-air lockout"));
+    assert_eq!(rd(&t)["next"], json!(1));
+    let tr = t.triggers();
+    let r = kgolx::triggers::handle_rosstalk(&mut t.e, &tr, "RUNDOWN GO", "pcr").unwrap().unwrap();
+    assert_eq!(r["ok"], json!(true));
+    assert_eq!(space(&t)["look"], json!("atg")); assert_eq!(rd(&t)["next"], json!(0));
+    assert_eq!(t.e.rundown_cue(None, -1.0).unwrap()["next"], json!(2));
+    let mut b = T::with(layers());
+    b.e.import_state(&t.e.export_state(false), true);
+    assert_eq!(b.e.state()["rundown"]["rows"].as_array().unwrap().len(), 2);
+    t.e.set_rundown(None, "panel").unwrap(); assert_eq!(rd(&t)["custom"], json!(false));
 }
 
 #[test]

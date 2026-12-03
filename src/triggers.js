@@ -4,6 +4,14 @@
 export function runAction(engine, action, source, by) {
   if (!action) return { ok: false, message: 'No action mapped' };
   const opts = { source, by: by || source };
+  // Rundown actions, for whatever the PCR sends playlist cues with: {"rundown": "go"|"next"|"back"}, optional "row".
+  if (action.rundown) {
+    const k = String(action.rundown).toLowerCase();
+    if (k === 'go') return engine.rundownGo({ ...opts, row: action.row });
+    if (k === 'next' || k === 'back') return engine.rundownCue({ step: k === 'next' ? 1 : -1, by: opts.by });
+    if (k === 'cue') return engine.rundownCue({ row: action.row, by: opts.by });
+    return { ok: false, message: 'Rundown action is go, next, back or cue' };
+  }
   if (action.panic) return engine.panic(action.panic, opts);
   if (action.release) return engine.release(action.release, opts);
   if ('onair' in action) return engine.setOnAir(action.space, action.onair, opts);
@@ -22,6 +30,9 @@ export function handleRossTalk(engine, triggers, line, by = 'rosstalk') {
   let m;
   if ((m = text.match(/^GPI\s+(\d+)$/))) return runAction(engine, triggers.gpi?.[m[1]], 'gpi', by);
   if ((m = text.match(/^CC\s+(\d+\/\d+\/\d+)$/))) return runAction(engine, triggers.cc?.[m[1]], 'cc', by);
+  if ((m = text.match(/^RUNDOWN\s+GO(?:\s+(\d+))?$/i))) return engine.rundownGo({ source: 'rundown', by, row: m[1] == null ? undefined : +m[1] });
+  if ((m = text.match(/^RUNDOWN\s+(NEXT|BACK)$/i))) return engine.rundownCue({ step: m[1].toUpperCase() === 'NEXT' ? 1 : -1, by });
+  if ((m = text.match(/^RUNDOWN\s+CUE\s+(\d+)$/i))) return engine.rundownCue({ row: +m[1], by });
   if ((m = text.match(/^LOOK\s+(\S+)\s+(\S+)$/))) return engine.fire(m[1], m[2], { source: 'rosstalk', by });
   if ((m = text.match(/^CHASE\s+(\S+)\s+(\S+)$/))) return engine.fireChase(m[1], m[2], { source: 'rosstalk', by });
   if ((m = text.match(/^STOPCHASE\s+(\S+)$/))) return engine.stopChase(m[1], { source: 'rosstalk', by });

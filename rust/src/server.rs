@@ -690,6 +690,30 @@ impl Server {
                 let space = req.q("space").filter(|s| !s.is_empty()).map(|s| json!(s)).unwrap_or_else(hit);
                 return sub(cmd(vec![("op", json!("stopChase")), ("space", space), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
             }
+            // Shared rundown: the cue list every panel, the Stream Deck and PCR triggers use. GO fires NEXT and moves it on.
+            ("GET", ["rundown"]) => { let c = lock(&self.core); ok(c.e.rundown_state()) }
+            ("POST", ["rundown"]) => return sub(cmd(vec![("op", json!("rundown")), ("rows", b["rows"].clone()), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["rundown", "cue"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("row", b["row"].clone()), ("step", b["step"].clone()), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["rundown", "go"]) => return sub(cmd(vec![("op", json!("rundownGo")), ("row", b["row"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
+            ("GET", ["rundown", "go"]) => {
+                let row = req.q("row").filter(|s| !s.is_empty()).and_then(|s| s.parse::<f64>().ok()).map(num).unwrap_or(Value::Null);
+                return sub(cmd(vec![("op", json!("rundownGo")), ("row", row), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["rundown", "next"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("step", json!(1)), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["rundown", "back"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("step", json!(-1)), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["companion-rundown"]) => {
+                let c = lock(&self.core);
+                let r = c.e.rundown_state();
+                let n = r["next"].as_u64().unwrap_or(0) as usize;
+                Ok(Reply::Text(match r["rows"].as_array().and_then(|a| a.get(n)) {
+                    Some(x) => {
+                        let (sp, lk) = (x["space"].as_str().unwrap_or(""), x["look"].as_str().unwrap_or(""));
+                        let label = c.e.look_def(sp, lk).and_then(|d| d.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| lk.to_string());
+                        format!("NEXT {}: {}", n + 1, label)
+                    }
+                    None => "NO RUNDOWN".into(),
+                }))
+            }
             ("GET", ["companion", id]) => {
                 let st = lock(&self.core).e.state();
                 let Some(s) = st["spaces"].as_array().and_then(|a| a.iter().find(|x| x["id"] == *id)).cloned() else { return Some(Err("Unknown space".into())) };

@@ -204,7 +204,7 @@ and `.md`: every key's row, column, label and GET URL, page by page. STUDIO puts
 scenic plus effects along the bottom, with AIR and BLACK OUT always bottom right; the top-right key flips to
 B STUDIOS (every secondary space's looks, OFF last). The Stream Deck monitor view draws the same map.
 
-The dials are a first proposal: turning only moves a pointer, so nothing changes on air until the push.
+The dials turn to pick and push to fire: turning only moves a pointer, so nothing changes on air until the push.
 
 | Dial | Turn | Push | Text for the dial's strip |
 | --- | --- | --- | --- |
@@ -215,6 +215,40 @@ The dials are a first proposal: turning only moves a pointer, so nothing changes
 
 On the switcher, hits are `macro on STUDIO_A-HIT1` to `HIT4` and `macro on STUDIO_A-HITSTOP`, plus the built-in
 `CHASE main niners` and `STOPCHASE main`. Closure 5 fires 49ers FX and closure 6 stops it (placeholder inputs).
+
+## Shared rundown
+
+The rundown is one cue list on the controller, saved with its state and copied to the peer. With no list saved it is
+the Studio's dayparts. Any of these move it, so whatever the PCR ends up sending playlist cues with can drive it:
+
+| From | GO (fire NEXT, then move NEXT on) | NEXT / BACK | Fire or cue row n |
+| --- | --- | --- | --- |
+| RossTalk | `RUNDOWN GO` | `RUNDOWN NEXT` / `RUNDOWN BACK` | `RUNDOWN GO n` / `RUNDOWN CUE n` |
+| Trigger map (GPI, CC, closures, mapped RossTalk strings) | `{"rundown": "go"}` | `{"rundown": "next"}` / `"back"` | `{"rundown": "go", "row": n}` / `{"rundown": "cue", "row": n}` |
+| HTTP (Companion, a playlist that sends URLs) | `GET /api/rundown/go` | `GET /api/rundown/next` / `back` | `GET /api/rundown/go?row=n` |
+| Panels | `POST /api/rundown/go` | `POST /api/rundown/cue {"step": 1}` | `POST /api/rundown/cue {"row": n}` |
+
+RossTalk and the trigger map fire through the on-air lock as automation does; the HTTP and panel routes get the on-air
+lockout (`override=1` after a confirm). `GET /api/rundown` returns the list, `POST /api/rundown {"rows": [...]}` replaces it
+(`{"rows": null}` goes back to the dayparts), and `GET /api/companion-rundown` is the text for a NEXT button.
+
+## On-air edit lock
+
+While a space is ON AIR, nothing in Edit reaches its output without an explicit fire. PREVIEW is refused (no override)
+and going on air ends a preview already up. Saving or rolling back a look that is live keeps the new version, but output
+holds the version that was fired; Edit shows it as HELD until the look is fired again, from any panel, trigger or the
+rundown. Off air, saving a live look updates output as before.
+
+## PREVIEW, UPDATE and FIRE in Edit
+
+Editing is BLIND by default: changes stay on screen (red, MANUAL) and off output. **PREVIEW** puts the unrecorded
+levels on output while you work, off air only. **UPDATE** (or **RECORD** for a new look) saves a version; on a live look
+off air that version goes straight to output. **FIRE** sends the recorded look to output with its fade. If there are
+unrecorded changes it asks: FIRE RECORDED or UPDATE + FIRE. On air it asks first (FIRE ON AIR), and firing is what
+releases a HELD version. While it runs the button reads FIRING then FADING with a percentage, a bar under it fills over
+the look's fade time and ends at LIVE with the version, a toast says what went out, and the look shows LIVE (or FADING)
+in the looks list, in the header and on Studio. The fire response carries `version`, `fade` and `onAir`, and
+`/api/looks/:space/:look/history` gives each version as both `v` and `version`.
 
 ## Importing the Eos show
 
@@ -313,7 +347,8 @@ not inside the real viewers, which need a GPU browser.
 - KFSN's real patch, looks, hits and switcher macro names: waiting on KFSN.
 - Green Screen, Interview, Rooftop and Flash patches: still placeholders (the Eos show patches the chroma and
   interview sets inside Studio's universes 2 and 3).
-- MOS rundown device for ENPS/iNews: for now the rundown fires through OverDrive/switcher RossTalk.
+- MOS rundown device for ENPS/iNews: for now the rundown fires through OverDrive/switcher RossTalk, closures or URLs
+  (see Shared rundown); which PCR system sends the playlist cues is still open.
 - A real light sensor: the rooftop takes readings at `POST /api/spaces/rooftop/sensor {"lux": n}`; a sensor box
   (for example an IoCore2 0-10 V input) would post there.
 - User logins and permissions (a shared token only).
@@ -329,7 +364,8 @@ Each panel remembers its view; TILES is the default.
   PCR calls on request on the right. B-studio buttons stay live while the Studio is on air.
 - **RUNDOWN:** one cue per row, a Studio talent look or a B-studio look. GO fires the NEXT row; Space is GO in this
   view. EDIT RUNDOWN adds, orders and removes rows and shows each row's playlist command (RossTalk
-  `LOOK <space> <look>`, or `GET /api/fire?space=..&look=..`). The rundown order is kept per panel in the browser for now.
+  `LOOK <space> <look>`, or `GET /api/fire?space=..&look=..`). The rundown lives on the controller, so every panel,
+  the Stream Deck and PCR triggers share one list and one NEXT (see Shared rundown).
 - **STREAM DECK:** the monitor for the PC beside the Stream Deck Studio: what is live, and the deck itself, two rows of
   16 keys with a push dial at each end, drawn from `public/v2/deckmap.js` (the same map the Companion export uses).
   Keys and dials are clickable; each key's Companion URL is in its tooltip.
@@ -344,8 +380,9 @@ bar, nudge keys and an Eos-style command line such as `3 @ 50`, `1 thru 4 @ full
 (numbered tiles by area with their fixture type, an Eos-style keypad and a level wheel). The grid keypad takes
 `[targets] @ [level] ENTER`, where targets are tile numbers, `a THRU b`, `+` and `−`; targets with no `@` just select,
 FULL and OUT finish at once, and `@ + 10` trims. The computer keyboard drives it with Eos's keyboard letters: digits,
-A or @, T for Thru, F for Full, O for Out, `=`/`+`, `-`, Enter, Backspace for Clear and Shift+Backspace or Esc to clear
-the line; the arrow keys turn the wheel. The wheel's knob turns and the levels move as it is dragged or scrolled, with
+A, @ or `*` for At, T for Thru, F for Full, O for Out, `=` or `+` for +, `-` for −, Shift+`=` for +% and Shift+`-` for
+−% (10% a press), Enter, Backspace for Clear, Shift+Backspace or Esc to clear the line, Page Down / Page Up for Next /
+Last and Ctrl+L for Select Last; each key shows its letter, and the arrow keys turn the wheel. The wheel's knob turns and the levels move as it is dragged or scrolled, with
 a FINE (1% a click) and COARSE (5% a click) switch. Areas are TALENT, SET, FIXTURE TYPES, HOUSE and OTHER, guessed from
 the group's name unless the group sets `"area"` in the station file. Eos groups split across universes show as one
 control. Every layout shares per-fixture parameters in DMX values, preview, record, update, delete, history and

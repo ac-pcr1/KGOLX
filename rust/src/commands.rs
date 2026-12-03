@@ -61,6 +61,9 @@ pub fn exec(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
             };
             engine.set_preview(space, def.as_ref(), &o, cmd.get("fade").and_then(|v| v.as_f64()))
         }
+        "rundown" => engine.set_rundown(cmd.get("rows"), &o.by),
+        "rundownCue" => engine.rundown_cue(opt_num(cmd, "row"), opt_num(cmd, "step").unwrap_or(0.0)),
+        "rundownGo" => engine.rundown_go(opt_num(cmd, "row"), &o),
         "rollback" => engine.rollback(space, st(cmd, "look"), to_num(cmd.get("version").unwrap_or(&Value::Null)), &o.by),
         "chase" => engine.fire_chase(space, st(cmd, "chase"), &o, opt_bool(cmd, "loop")),
         "stopChase" => engine.stop_chase(space, &o, "stopped"),

@@ -55,11 +55,65 @@ test('preview shows the edit live, and firing a look ends it', () => {
   assert.equal(ch(1), v(60));
 });
 
-test('preview is refused on air without the override', () => {
-  const { e } = make();
+test('on-air edit lock: preview is refused even with an override, and going on air ends one', () => {
+  const { e, adv, ch, st } = make();
+  e.fire('main', 'am'); adv(5000);
+  e.setPreview('main', { channels: { '1/1': 25 } }, { fade: 0 }); adv(10);
+  assert.equal(ch(1), v(25));
+  e.setOnAir('main', true); adv(1000);
+  assert.equal(st().preview, false);
+  assert.equal(ch(1), v(80));
+  assert.equal(e.setPreview('main', { channels: { '1/1': 25 } }, { source: 'panel' }).refused, 'on-air edit lock');
+  assert.equal(e.setPreview('main', { channels: { '1/1': 25 } }, { source: 'panel', override: true }).ok, false);
+});
+
+test('on-air edit lock: saving a live look holds the old version on output until it is fired', () => {
+  const { e, adv, ch, st } = make();
+  e.fire('main', 'am'); adv(5000);
   e.setOnAir('main', true);
-  assert.equal(e.setPreview('main', { channels: { '1/1': 25 } }, { source: 'panel' }).refused, 'on-air lockout');
-  assert.equal(e.setPreview('main', { channels: { '1/1': 25 } }, { source: 'panel', override: true }).ok, true);
+  const def = structuredClone(e.lookDef('main', 'am'));
+  def.channels = { ...(def.channels || {}), '1/1': 20 };
+  const r = e.saveLook('main', 'am', def);
+  assert.equal(r.held, true);
+  adv(3000);
+  assert.equal(ch(1), v(80));
+  assert.deepEqual(st().held, [{ look: 'am', onOutput: 1, saved: 2 }]);
+  // a held version survives a hand-over to the peer
+  const b = make(); b.e.importState(e.exportState({ withLooks: true })); b.adv(10);
+  assert.equal(b.st().held.length, 1);
+  const f = e.fire('main', 'am', { source: 'rosstalk' });
+  assert.equal(f.version, 2); assert.equal(typeof f.fade, 'number'); assert.equal(f.onAir, true);
+  adv(5000);
+  assert.equal(ch(1), v(20));
+  assert.deepEqual(st().held, []);
+  // off air, a save goes straight out as before
+  e.setOnAir('main', false);
+  def.channels['1/1'] = 30; e.saveLook('main', 'am', def); adv(3000);
+  assert.equal(ch(1), v(30));
+  const h = e.history('main', 'am');
+  assert.equal(h.versions[0].version, 1); assert.equal(h.versions[0].v, 1); assert.equal(h.versions[0].by, 'config');
+});
+
+test('shared rundown: defaults to the dayparts, GO fires NEXT and moves on, rows can be set and cued', () => {
+  const { e, st } = make();
+  const rd = () => e.state().rundown;
+  assert.deepEqual(rd().rows.map(r => r.look), (config.spaces[0].dayparts || []));
+  assert.equal(rd().custom, false);
+  const g = e.rundownGo({ source: 'panel' });
+  assert.equal(g.ok, true); assert.equal(st().look, rd().rows[0].look); assert.equal(rd().next, 1);
+  e.setRundown([{ space: 'main', look: 'am' }, { space: 'main', look: 'atg' }]);
+  assert.equal(rd().custom, true);
+  assert.throws(() => e.setRundown([{ space: 'main', look: 'nope' }]), /Unknown cue/);
+  assert.equal(e.rundownCue({ row: 2 }).next, 2);
+  e.setOnAir('main', true);
+  assert.equal(e.rundownGo({ source: 'panel' }).refused, 'on-air lockout');
+  assert.equal(rd().next, 1);
+  assert.equal(e.rundownGo({ source: 'rundown' }).ok, true);
+  assert.equal(st().look, 'atg'); assert.equal(rd().next, 0);
+  assert.equal(e.rundownCue({ step: -1 }).next, 2);
+  const b = make(); b.e.importState(e.exportState());
+  assert.deepEqual(b.e.state().rundown.rows.map(r => r.look), ['am', 'atg']);
+  e.setRundown(null); assert.equal(rd().custom, false);
 });
 
 test('recorded looks keep their layer and can be deleted; station looks cannot', () => {

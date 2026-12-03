@@ -54,6 +54,10 @@ export function createDemoBackend(config) {
     ['POST', /^\/api\/spaces\/([^/]+)\/looks\/([^/]+)\/rollback$/, (b, m) => engine.rollback(m[1], m[2], b.version, P(b))],
     ['POST', /^\/api\/spaces\/([^/]+)\/chase$/, (b, m) => engine.fireChase(m[1], b.chase, { ...P(b), loop: b.loop })],
     ['POST', /^\/api\/spaces\/([^/]+)\/chase\/stop$/, (b, m) => engine.stopChase(m[1], P(b))],
+    ['GET', /^\/api\/rundown$/, () => engine.rundownState()],
+    ['POST', /^\/api\/rundown$/, b => engine.setRundown(b.rows ?? null, P(b))],
+    ['POST', /^\/api\/rundown\/cue$/, b => engine.rundownCue({ row: b.row, step: b.step, by: 'panel' })],
+    ['POST', /^\/api\/rundown\/go$/, b => engine.rundownGo({ ...P(b), row: b.row })],
     // Companion-style GETs and the Stream Deck Studio dials (public/v2/deckmap.js must be loaded first).
     ['GET', /^\/api\/fire\?/, (b, m, q) => engine.fire(q.get('space'), q.get('look'), { by: 'companion', source: 'companion', override: q.get('override') === '1' })],
     ['GET', /^\/api\/onair\?/, (b, m, q) => engine.setOnAir(q.get('space'), q.get('on') === '1', { by: 'companion', source: 'companion' })],

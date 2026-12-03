@@ -179,3 +179,26 @@ input.d-man,input.d-up,input.d-down,input.d-trk{font-weight:700}
 .sp .glv span{display:inline-flex;gap:5px;padding:2px 6px;border-radius:3px;background:var(--p2);border:1px solid var(--ln)}
 .sp .glv em{font-style:normal;text-transform:uppercase;color:var(--dim);max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .sp .glv b{font-weight:700}
 .sp .glv span.d-def b{color:var(--d-def)}
+/* Grid keypad: ETC Eos keys with their keyboard shortcut under each */
+.egr .kp .kpad{grid-template-columns:repeat(4,1fr)}
+.egr .kp .kpad button{display:flex;flex-direction:column;align-items:center;gap:1px;padding:7px 2px;font:600 12px var(--mono)}
+.egr .kp .kpad button small{font:600 8.5px var(--mono);color:var(--mut);letter-spacing:.04em}
+.egr .kp .kpad button.w2{grid-column:span 2}
+.egr .kp .ent{display:flex;flex-direction:column;align-items:flex-end;gap:2px}
+.egr .kp .ent small{font:600 9px var(--mono);color:var(--warn)}
+.egr .kp .ent.nofocus{border-color:var(--warn)}
+
+/* FIRE from Edit: armed, fading, live */
+button.fire{border-color:var(--live);color:var(--live);font-weight:700;min-width:96px}
+button.fire.air{border-color:var(--air);color:#fff;background:rgba(255,59,48,.18)}
+button.fire.arm{background:var(--live);color:#000;border-color:var(--live)}
+button.fire.fade{background:rgba(47,210,122,.22);color:#fff}
+button.fire.done{box-shadow:inset 0 0 0 1px var(--live)}
+.fbar{position:relative;height:16px;margin:-4px 0 10px;border:1px solid var(--ln);border-radius:3px;background:var(--p1);overflow:hidden}
+.fbar i{display:block;height:100%;width:0;background:var(--live);opacity:.55}
+.fbar.arm i{width:100%;opacity:.25;animation:fpulse .5s ease-in-out infinite alternate}
+.fbar.done{border-color:var(--live)}
+.fbar span{position:absolute;inset:0;display:flex;align-items:center;padding:0 8px;font:600 10px var(--mono);letter-spacing:.08em;color:var(--tx)}
+@keyframes fpulse{from{opacity:.1}to{opacity:.4}}
+.ehint{font:10px var(--mono);color:var(--mut);letter-spacing:.04em;margin:-4px 0 10px}
+.ehint b{color:var(--dim);font-weight:600}

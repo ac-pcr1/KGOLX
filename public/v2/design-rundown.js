@@ -39,27 +39,27 @@
     .rd .fx button.live{border-color:var(--hit);color:var(--hit)}
     .locked .rd .go button,.locked .rd td{opacity:.5}
   `));
-  const KEY = 'lx2.rundown';
-  const load = () => { try { const r = JSON.parse(lx.store.get(KEY) || 'null'); return Array.isArray(r) ? r : null; } catch { return null; } };
-  const save = r => lx.store.set(KEY, JSON.stringify(r));
-  let rows = null, next = 0, editing = false;
+  // The rundown lives on the controller, so every panel, the Stream Deck and PCR triggers share one cue list and
+  // one NEXT. A list kept in this browser by an earlier version is offered to the controller once.
+  const OLD = 'lx2.rundown';
+  let editing = false, migrated = false;
   const S0 = () => lx.studio;
-  const valid = r => { const S = lx.space(r.space); return S && S.looks.some(l => l.name === r.look); };
+  const RD = () => lx.state.rundown || { rows: [], next: 0, custom: false };
   const isLive = r => { const S = lx.space(r.space); return S ? (r.space === S0().id ? lx.isLive(S, r.look) : S.look === r.look) : false; };
   const B = () => lx.state.spaces.filter(s => s.id !== S0().id);
+  const set = rows => lx.act('/api/rundown', { rows });
+  const cue = body => lx.act('/api/rundown/cue', body);
+  function migrate() {
+    if (migrated) return; migrated = true;
+    let old = null; try { old = JSON.parse(lx.store.get(OLD) || 'null'); } catch {}
+    if (Array.isArray(old) && old.length && !RD().custom) set(old).then(r => { if (r && r.ok !== false) lx.store.set(OLD, ''); });
+  }
 
   lx.designs.rundown = (root) => {
     const S = S0();
-    if (!rows) rows = (load() || (S.dayparts || []).map(look => ({ space: S.id, look }))).filter(valid);
-    rows = rows.filter(valid);
-    if (next >= rows.length) next = 0;
-    const liveIdx = rows.findIndex(isLive);
-    const set = r => { rows = r; save(rows); lx.render(); };
-    const go = async () => {
-      const r = rows[next]; if (!r) return;
-      const res = await lx.fire(r.space, r.look);
-      if (res && res.ok !== false && !res.refused) { next = (next + 1) % rows.length; lx.render(); }
-    };
+    migrate();
+    const { rows, next } = RD();
+    const go = () => lx.act('/api/rundown/go', {});
     root.className = S.onAir ? 'locked' : '';
     root.replaceChildren(
       lx.studioBar(S),
@@ -70,7 +70,7 @@
               const Sp = lx.space(r.space), studio = r.space === S.id;
               const d = studio ? lx.def(S.id, r.look) : null;
               const live = isLive(r);
-              return h('tr', { class: live ? 'live' : i === next ? 'next' : '', onclick: () => { next = i; lx.render(); }, ondblclick: () => lx.fire(r.space, r.look) },
+              return h('tr', { class: live ? 'live' : i === next ? 'next' : '', onclick: () => cue({ row: i + 1 }), ondblclick: () => lx.act('/api/rundown/go', { row: i + 1 }) },
                 h('td', { class: 'q' }, String(i + 1)),
                 h('td', { class: 'sp' + (studio ? '' : ' b') }, studio ? 'STUDIO' : Sp.name.toUpperCase()),
                 h('td', {}, lx.label(Sp, r.look).toUpperCase()),
@@ -83,9 +83,9 @@
                   h('button', { class: 'danger', onclick: () => set(rows.filter((_, j) => j !== i)) }, '✕')) : h('td', {}));
             }))),
           h('div', { class: 'row', style: { marginTop: '8px' } },
-            h('span', { class: 'mut m', style: { fontSize: '11px' } }, 'CLICK: SET NEXT · DOUBLE-CLICK: FIRE NOW · SPACE: GO'),
+            h('span', { class: 'mut m', style: { fontSize: '11px' } }, 'CLICK: SET NEXT · DOUBLE-CLICK: FIRE NOW · SPACE: GO · SHARED BY EVERY PANEL'),
             h('button', { style: { marginLeft: 'auto', padding: '5px 10px', font: '11px var(--mono)' }, class: editing ? 'on' : '', onclick: () => { editing = !editing; lx.render(); } }, editing ? 'DONE' : 'EDIT RUNDOWN'),
-            editing ? h('button', { style: { padding: '5px 10px', font: '11px var(--mono)' }, onclick: () => set((S.dayparts || []).map(look => ({ space: S.id, look }))) }, 'RESET') : null,
+            editing ? h('button', { style: { padding: '5px 10px', font: '11px var(--mono)' }, onclick: () => set(null) }, 'RESET') : null,
             editing ? h('select', { style: { font: '11px var(--mono)' }, onchange: e => { if (e.target.value) set([...rows, { space: S.id, look: e.target.value }]); } },
               h('option', { value: '' }, '+ STUDIO CUE'), (S.dayparts || []).map(n => h('option', { value: n }, lx.label(S, n)))) : null),
           S.hits?.length ? h('div', { class: 'fx' }, h('span', { class: 'hd', style: { margin: '0 6px 0 0' } }, 'EFFECTS'),
@@ -94,8 +94,8 @@
         h('div', {},
           h('div', { class: 'go' },
             h('button', { class: 'g', onclick: go }, rows[next] ? `GO ${lx.label(lx.space(rows[next].space), rows[next].look).toUpperCase()}` : 'GO'),
-            h('button', { onclick: () => { next = (next - 1 + rows.length) % rows.length; lx.render(); } }, 'BACK'),
-            h('button', { onclick: () => { next = (next + 1) % rows.length; lx.render(); } }, 'SKIP')),
+            h('button', { onclick: () => cue({ step: -1 }) }, 'BACK'),
+            h('button', { onclick: () => cue({ step: 1 }) }, 'SKIP')),
           h('div', { class: 'hd' }, (S.sections?.specials || 'SCENIC'), h('span', { class: 'r' }, 'OVERLAY')),
           h('div', { class: 'ov' }, (S.specials || []).map(n => h('button', { class: lx.isLive(S, n) ? 'live' : '', onclick: () => lx.fire(S.id, n) }, lx.label(S, n).toUpperCase()))),
           h('div', { class: 'hd', style: { marginTop: '14px' } }, 'B STUDIOS', h('span', { class: 'r' }, editing ? '+ ADDS TO RUNDOWN' : 'ON REQUEST')),

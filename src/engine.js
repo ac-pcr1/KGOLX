@@ -60,6 +60,7 @@ export class Engine {
     this.spaces = new Map();
     this.looks = {};          // looks[space][name] = {versions:[{v, at, by, note, def}], current}
     this.health = {};
+    this.rundown = { rows: null, next: 0 }; // shared rundown: null rows = the Studio's dayparts
     const saved = opts.looksState || {};
     for (const cfg of config.spaces) this._addSpace(cfg, saved[cfg.id] || {});
     this._updateLooksTag();
@@ -87,6 +88,7 @@ export class Engine {
       lastActivity: this.now(), shutoffWarned: false,
       chase: null, // {name, step, stepAt, startedAt, endsAt, loop, prevLook, source, by}
       preview: null, // a look being edited, shown live in place of the look
+      held: {},      // on-air edit lock: look name -> version still on output until the look is fired again
       stack: [],     // "ltp" spaces: looks in the order fired; each holds only the addresses it names
     };
     this.spaces.set(cfg.id, S);
@@ -103,6 +105,11 @@ export class Engine {
     const S = this.spaces.get(id);
     if (!S) throw new Error(`Unknown space: ${id}`);
     return S;
+  }
+  // The version a space is putting out: the saved one, unless an edit was saved while the space was on air.
+  _liveDef(S, name) {
+    const v = S.held?.[name];
+    return v ? this.looks[S.id]?.[name]?.versions.find(x => x.v === v)?.def || this.lookDef(S.id, name) : this.lookDef(S.id, name);
   }
   lookDef(spaceId, name) {
     const rec = this.looks[spaceId]?.[name];
@@ -197,7 +204,7 @@ export class Engine {
     if (S.chase) {
       // A chase step sits on top of the look that was up before: groups the step names are replaced,
       // everything else (talent light, for instance) stays as the look had it.
-      const out = S.cfg.ltp ? this._renderStack(S) : this._render(S, S.chase.prevLook && S.chase.prevLook !== 'auto' ? this.lookDef(S.id, S.chase.prevLook) : null);
+      const out = S.cfg.ltp ? this._renderStack(S) : this._render(S, S.chase.prevLook && S.chase.prevLook !== 'auto' ? this._liveDef(S, S.chase.prevLook) : null);
       const step = this.chaseDef(S.id, S.chase.name)?.steps[S.chase.step];
       if (step) this._applyDef(S, step, out, { cct: false });
       return out;
@@ -205,7 +212,7 @@ export class Engine {
     if (S.preview) return this._render(S, S.preview);
     if (S.cfg.ltp) return this._renderStack(S);
     if (S.sensor && S.sensor.auto && S.sensor.level != null) return this._renderLevel(S, S.sensor.level);
-    const def = S.look ? this.lookDef(S.id, S.look) : null;
+    const def = S.look ? this._liveDef(S, S.look) : null;
     if (S.sensor && def && def.level != null && S.sensor.trim) {
       return this._renderLevel(S, clamp(def.level + S.sensor.trim, 0, 100));
     }
@@ -216,7 +223,7 @@ export class Engine {
   // so a scenic look fired after a talent look changes the set and leaves the talent light alone.
   _renderStack(S) {
     const out = this._render(S, null);
-    for (const name of S.stack) { const d = this.lookDef(S.id, name); if (d) this._applyDef(S, d, out); }
+    for (const name of S.stack) { const d = this._liveDef(S, name); if (d) this._applyDef(S, d, out); }
     return out;
   }
   _push(S, name) {
@@ -268,6 +275,8 @@ export class Engine {
     S.chase = null;
     S.preview = null;
     S.look = look;
+    // An explicit fire sends the saved version, ending any on-air hold on this look and the looks it brings.
+    for (const n of [look, ...(def.then || [])]) delete S.held[n];
     if (S.cfg.ltp) { this._push(S, look); for (const n of def.then || []) this._push(S, n); }
     if (S.sensor) S.sensor.auto = false;
     this._touch(S);
@@ -278,7 +287,8 @@ export class Engine {
       const L = this.spaces.get(S.linkedTo);
       if (L && this.lookDef(L.id, look)) this.fire(L.id, look, { source, by, fade, override, _linked: true });
     }
-    return { ok: true, space: spaceId, look };
+    const fadeSec = Number(fade ?? def.fade ?? this.ctl.defaultFadeSec ?? 3) || 0;
+    return { ok: true, space: spaceId, look, version: this.looks[spaceId][look].current, fade: fadeSec, onAir: S.onAir, ...(override ? { override: true } : {}) };
   }
 
   panic(target = 'all', { by = 'api', source = 'api' } = {}) {
@@ -300,6 +310,8 @@ export class Engine {
   setOnAir(spaceId, on, { by = 'api', source = 'api' } = {}) {
     const S = this.space(spaceId);
     S.onAir = !!on; this._touch(S);
+    // Going on air ends an Edit preview, so output goes back to the look that was fired.
+    if (S.onAir && S.preview) { S.preview = null; this._retarget(S, 0.5); this.log('preview', { space: spaceId, on: false, by, note: 'ended: on air' }); }
     this.log('onair', { space: spaceId, on: S.onAir, by, source });
     this.onChange('space', spaceId);
     return { ok: true, onAir: S.onAir };
@@ -343,9 +355,10 @@ export class Engine {
   // Show a look being edited live, in place of the look. def null ends the preview.
   setPreview(spaceId, def, { source = 'api', by = source, override = false, fade = 0.3 } = {}) {
     const S = this.space(spaceId);
-    if (def && S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
-      this.log('refused', { space: spaceId, preview: true, source, by, reason: 'on-air lockout' });
-      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Preview refused.` };
+    // On-air edit lock: Edit never reaches output while the space is on air, override or not.
+    if (def && S.onAir) {
+      this.log('refused', { space: spaceId, preview: true, source, by, reason: 'on-air edit lock' });
+      return { ok: false, refused: 'on-air edit lock', message: `${S.cfg.name} ON AIR. Preview is locked until it is off air.` };
     }
     const was = !!S.preview;
     S.preview = def ? { groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) } : null;
@@ -482,6 +495,7 @@ export class Engine {
     const rec = this.looks[spaceId][name] ||= { current: 0, versions: [] };
     const v = (rec.versions.at(-1)?.v || 0) + 1;
     const prev = rec.current ? this.lookDef(spaceId, name) : null;
+    const was = rec.current;
     const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
     for (const k of ['layer', 'base', 'then']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
     rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
@@ -489,7 +503,16 @@ export class Engine {
     this._updateLooksTag();
     this.log('save', { space: spaceId, look: name, version: v, by, note });
     this.persist(this.looks);
-    if (S.look === name || S.stack.includes(name)) this._retarget(S, 1);
+    const live = S.look === name || S.stack.includes(name) || S.chase?.prevLook === name;
+    if (live && S.onAir) {
+      // On-air edit lock: the new version is saved, but output keeps the version that was fired until it is fired again.
+      if (was && !S.held[name]) S.held[name] = was;
+      this.log('held', { space: spaceId, look: name, version: v, onOutput: S.held[name] || null, by });
+      this.onChange('space', spaceId);
+      return { ok: true, version: v, held: true, message: `Saved v${v}. ${S.cfg.name} is ON AIR: output keeps the old version until you fire it.` };
+    }
+    delete S.held[name];
+    if (live) this._retarget(S, 1);
     return { ok: true, version: v };
   }
   // Save what the space is putting out right now as a look (channel levels)
@@ -522,7 +545,7 @@ export class Engine {
   }
   history(spaceId, name) {
     const rec = this.looks[spaceId]?.[name];
-    return rec ? { current: rec.current, versions: rec.versions.map(({ v, at, by, note }) => ({ v, at, by, note })) } : null;
+    return rec ? { current: rec.current, versions: rec.versions.map(({ v, at, by, note }) => ({ v, version: v, at, by: by || 'unknown', note: note || '' })) } : null;
   }
 
   // ---------- time ----------
@@ -576,24 +599,26 @@ export class Engine {
       const remain = S.fading ? Math.max(0, S.fadeStart + S.fadeMs - now) : 0;
       spaces[S.id] = {
         look: S.look, onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, trims: { ...S.trims }, cct: S.cct,
-        preview: S.preview, stack: [...S.stack],
+        preview: S.preview, stack: [...S.stack], held: { ...S.held },
         sensor: S.sensor ? { ...S.sensor } : null, idleMs: now - S.lastActivity, shutoffWarned: S.shutoffWarned,
         fadeRemainingMs: remain, cur: sparse(S.cur), target: sparse(S.target),
         chase: S.chase ? { name: S.chase.name, step: S.chase.step, stepElapsedMs: now - S.chase.stepAt, runElapsedMs: now - S.chase.startedAt,
           remainingMs: S.chase.endsAt == null ? null : Math.max(0, S.chase.endsAt - now), loop: S.chase.loop, prevLook: S.chase.prevLook, source: S.chase.source, by: S.chase.by } : null,
       };
     }
-    return { looksTag: this.looksTag, spaces, ...(withLooks ? { looks: this.looks } : {}) };
+    return { looksTag: this.looksTag, spaces, rundown: structuredClone(this.rundown), ...(withLooks ? { looks: this.looks } : {}) };
   }
   importState(snap, { resumeFades = true } = {}) {
     const now = this.now();
     if (snap.looks) { this.looks = structuredClone(snap.looks); this._updateLooksTag(); }
+    if (snap.rundown) this.rundown = { rows: Array.isArray(snap.rundown.rows) ? snap.rundown.rows : null, next: Number(snap.rundown.next) || 0 };
 
     for (const [id, x] of Object.entries(snap.spaces || {})) {
       const S = this.spaces.get(id);
       if (!S) continue;
       S.look = x.look; S.onAir = !!x.onAir; S.panic = !!x.panic; S.linkedTo = x.linkedTo || null;
       S.preview = x.preview || null;
+      S.held = { ...(x.held || {}) };
       S.stack = (x.stack || []).filter(n => this.looks[id]?.[n]);
       for (const g of Object.keys(S.trims)) if (x.trims && g in x.trims) S.trims[g] = x.trims[g];
       if (S.cfg.cct && x.cct != null) S.cct = x.cct;
@@ -650,10 +675,59 @@ export class Engine {
     return out;
   }
 
+  // ---------- shared rundown: one cue list for every panel, the Stream Deck and PCR triggers ----------
+  _studio() { return this.spaces.get('main') || this.spaces.values().next().value; }
+  _rundownRows() {
+    const S = this._studio();
+    const rows = this.rundown.rows ?? (S?.cfg.dayparts || []).map(look => ({ space: S.id, look }));
+    return rows.filter(r => this.spaces.has(r.space) && this.looks[r.space]?.[r.look]);
+  }
+  rundownState() {
+    const rows = this._rundownRows();
+    return { rows, next: rows.length ? Math.min(this.rundown.next, rows.length - 1) : 0, custom: this.rundown.rows != null };
+  }
+  setRundown(rows, { by = 'api' } = {}) {
+    if (rows == null) this.rundown.rows = null;
+    else {
+      if (!Array.isArray(rows)) throw new Error('rows must be a list of {space, look}');
+      const clean = rows.slice(0, 200).map(r => ({ space: String(r?.space || ''), look: String(r?.look || '') }));
+      const bad = clean.find(r => !this.spaces.has(r.space) || !this.looks[r.space]?.[r.look]);
+      if (bad) throw new Error(`Unknown cue ${bad.space} ${bad.look}`);
+      this.rundown.rows = clean;
+    }
+    const n = this._rundownRows().length;
+    if (this.rundown.next >= n) this.rundown.next = 0;
+    this.log('rundown', { rows: n, custom: this.rundown.rows != null, by });
+    this.onChange('rundown');
+    return { ok: true, ...this.rundownState() };
+  }
+  // Move the NEXT pointer: to a row (1-based) or by a step.
+  rundownCue({ row, step, by = 'api' } = {}) {
+    const n = this._rundownRows().length;
+    if (!n) return { ok: false, message: 'Rundown is empty' };
+    const cur = Math.min(this.rundown.next, n - 1);
+    const i = row != null ? Number(row) - 1 : cur + Number(step || 0);
+    if (row != null && !(i >= 0 && i < n)) return { ok: false, message: `No rundown row ${row}` };
+    this.rundown.next = ((i % n) + n) % n;
+    this.onChange('rundown');
+    return { ok: true, next: this.rundown.next + 1 };
+  }
+  // GO: fire the NEXT row (or a given row) and move NEXT on. On-air lockout applies as for any fire.
+  rundownGo({ row, source = 'api', by = source, override = false } = {}) {
+    const rows = this._rundownRows();
+    if (!rows.length) return { ok: false, message: 'Rundown is empty' };
+    const i = row != null ? Number(row) - 1 : Math.min(this.rundown.next, rows.length - 1);
+    if (!(i >= 0 && i < rows.length)) return { ok: false, message: `No rundown row ${row}` };
+    const r = this.fire(rows[i].space, rows[i].look, { source, by, override });
+    if (r.ok) { this.rundown.next = (i + 1) % rows.length; this.onChange('rundown'); }
+    return { ...r, row: i + 1, next: this.rundown.next + 1 };
+  }
+
   state() {
     const now = this.now();
     return {
       controller: this.ctl.name, station: this.station, panel: this.panel, role: this.outputRole, time: new Date(now).toISOString(),
+      rundown: this.rundownState(),
       spaces: [...this.spaces.values()].map(S => {
         const min = S.cfg.idleShutoffMin || 0;
         const remain = min > 0 && S.look && S.look !== 'off' && !S.onAir && !S.panic ? Math.max(0, Math.round((min * 60000 - (now - S.lastActivity)) / 1000)) : null;
@@ -663,6 +737,7 @@ export class Engine {
           lookLabel: S.chase ? `FX: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : S.cfg.ltp ? this._stackLabel(S) : def?.label || null,
           stack: S.cfg.ltp ? [...S.stack] : null, sections: S.cfg.sections || null,
           onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, preview: !!S.preview,
+          held: Object.entries(S.held).map(([look, v]) => ({ look, onOutput: v, saved: this.looks[S.id]?.[look]?.current })),
           groupLabels: Object.fromEntries(Object.entries(S.cfg.groups || {}).filter(([, d]) => d.label).map(([g, d]) => [g, d.label])),
           fading: S.fading, fadeProgress: S.fading && S.fadeMs ? round1(Math.min(1, (now - S.fadeStart) / S.fadeMs)) : 1,
           trims: S.cfg.trims ? Object.fromEntries(Object.entries(S.cfg.trims).map(([g, label]) => [g, { label, value: S.trims[g] }])) : null,

@@ -34,6 +34,9 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
     case 'deleteLook': return engine.deleteLook(cmd.space, cmd.look, { by: o.by });
     case 'rollback': return engine.rollback(cmd.space, cmd.look, cmd.version, { by: o.by });
     case 'chase': return engine.fireChase(cmd.space, cmd.chase, { ...o, loop: cmd.loop });
+    case 'rundown': return engine.setRundown(cmd.rows ?? null, o);
+    case 'rundownCue': return engine.rundownCue({ row: cmd.row, step: cmd.step, by: o.by });
+    case 'rundownGo': return engine.rundownGo({ ...o, row: cmd.row });
     case 'stopChase': return engine.stopChase(cmd.space, o);
     case 'rosstalk': return handleRossTalk(engine, triggers, String(cmd.text || ''), o.by) || { ok: false, message: 'Empty RossTalk line' };
     case 'closure': return handleClosure(engine, triggers, Number(cmd.n), cmd.state === 'open' ? 'open' : 'close', o.by);

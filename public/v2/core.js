@@ -77,6 +77,13 @@
     d.onclose = () => { res(d.returnValue === 'yes'); d.remove(); };
     document.body.append(d); d.showModal();
   });
+  // Dialog with several answers: buttons is [[value, label, cls], ...]; Esc or the first button cancels.
+  lx.choose = (text, buttons) => new Promise(res => {
+    const d = h('dialog', {}, h('div', { class: 'm' }, text),
+      h('menu', {}, buttons.map(([v, l, c]) => h('button', { class: c || '', onclick: () => d.close(v) }, l))));
+    d.onclose = () => { res(d.returnValue || buttons[0][0]); d.remove(); };
+    document.body.append(d); d.showModal();
+  });
   lx.act = async (path, body = {}) => {
     let r = await backend.call('POST', path, { by: 'panel', ...body });
     if (r && r.refused === 'on-air lockout') {
@@ -275,7 +282,45 @@
   async function save(name, extra = {}) {
     const def = { ...ed.def, ...extra };
     const r = await lx.act(`/api/spaces/${ed.space}/looks/${name}/save`, { def, note: extra.note || (ed.look === name ? 'Edit Levels: update' : 'Edit Levels: record') });
-    if (r && r.ok !== false) { lx.toast(`${name.toUpperCase()} SAVED`); await loadLook(name); }
+    if (r && r.ok !== false) { lx.toast(r.held ? r.message.toUpperCase() : `${name.toUpperCase()} SAVED`, !!r.held); await loadLook(name); }
+    schedule();
+    return r;
+  }
+  // ---------- FIRE from Edit ----------
+  // FIRE sends the RECORDED look to output with its fade. Unrecorded (red) edits are offered as UPDATE + FIRE.
+  // On air, FIRE asks first; firing is the one way an on-air edit reaches output, and it releases a HELD version.
+  // Feedback: FIRING button, a fade bar timed to the look's fade, a toast, LIVE in the looks list and on Studio.
+  async function fireEdit(S, lk, fadeIn) {
+    const name = ed.look; if (!name || ed.firing?.state === 'arm') return;
+    const lab = (lk?.label || name).toUpperCase();
+    let mode = 'recorded';
+    if (ed.dirty) {
+      mode = await lx.choose(`${lab} HAS UNRECORDED CHANGES (RED). FIRE SENDS THE RECORDED LOOK.`,
+        [['cancel', 'CANCEL'], ['recorded', `FIRE RECORDED v${lk?.version ?? ''}`.trim()], ['update', 'UPDATE + FIRE', 'on']]);
+      if (mode === 'cancel') return;
+    }
+    if (S.onAir && !(await lx.confirm(`${S.name.toUpperCase()} IS ON AIR. FIRE ${lab} TO OUTPUT NOW?`, 'FIRE ON AIR'))) return;
+    if (mode === 'update') { const r = await save(name, { fade: Number(fadeIn) || 0 }); if (!r || r.ok === false) return; }
+    ed.firing = { look: name, state: 'arm' }; schedule();
+    const r = await lx.act(`/api/spaces/${ed.space}/fire`, { look: name, ...(S.onAir ? { override: true } : {}) });
+    if (!r || r.ok === false || r.refused) { ed.firing = null; schedule(); return; }
+    ed.preview = false; // the controller ends an Edit preview when a look is fired
+    const fade = Number(r.fade ?? ed.def.fade ?? 3) || 0;
+    ed.firing = { look: name, state: 'fade', t0: performance.now(), fade, version: r.version };
+    lx.toast(`${lab} FIRED · v${r.version ?? lk?.version ?? ''} · ${fade}s FADE${r.onAir ? ' · ON AIR' : ''}`);
+    schedule(); fireTick();
+  }
+  const fireP = f => !f ? 0 : f.state === 'done' ? 1 : f.state !== 'fade' ? 0 : f.fade > 0 ? Math.min(1, (performance.now() - f.t0) / (f.fade * 1000)) : 1;
+  function fireTick() {
+    const f = ed.firing; if (!f || f.state !== 'fade') return;
+    const p = fireP(f);
+    const bar = document.querySelector('#fbar i'), lab = document.querySelector('#fbar span'), btn = document.querySelector('#firebtn');
+    if (bar) bar.style.width = `${(p * 100).toFixed(1)}%`;
+    if (lab) lab.textContent = p < 1 ? `FADING ${Math.round(p * 100)}% · ${Math.max(0, f.fade * (1 - p)).toFixed(1)}s` : `LIVE v${f.version ?? ''}`;
+    if (btn) btn.textContent = p < 1 ? `FADING ${Math.round(p * 100)}%` : 'FIRE';
+    if (p < 1) return requestAnimationFrame(fireTick);
+    f.state = 'done'; f.doneAt = performance.now();
+    setTimeout(() => { if (ed.firing === f) { ed.firing = null; schedule(); } }, 2500);
     schedule();
   }
   async function del(name) {
@@ -392,8 +437,8 @@
       const step = ed.fine ? 1 : 5;
       const avg = () => sel.length ? Math.round(sel.reduce((s, e) => s + eLevel(e), 0) / sel.length) : 0;
       const tiles = new Map();
-      const kb = t => h('button', { 'data-k': t, class: (t === 'ENTER' ? 'on ' : '') + (ed.kpHit?.t === t && Date.now() - ed.kpHit.at < 180 ? 'hit' : ''), onclick: () => kpKey(t) },
-        t === '-' ? '−' : t === 'CLR' ? 'CLEAR' : t);
+      const kb = t => h('button', { 'data-k': t, class: (t === 'ENTER' ? 'on ' : '') + (/%/.test(t) ? 'w2 ' : '') + (ed.kpHit?.t === t && Date.now() - ed.kpHit.at < 180 ? 'hit' : ''), title: KEYNAME[t] ? `Keyboard: ${KEYNAME[t]}` : '', onclick: () => kpKey(t) },
+        t === '-' ? '−' : t === '-%' ? '−%' : t === 'CLR' ? 'CLEAR' : t, KEYCAP[t] ? h('small', {}, KEYCAP[t]) : null);
       const avgEl = h('span', { class: 'r' }, sel.length ? `${avg()}%` : '');
       const knob = h('div', { class: 'knob', style: { transform: `rotate(${ed.wrot || 0}deg)` } });
       const wv = h('span', { class: 'wv' }, sel.length ? `${avg()}%` : 'SELECT', h('small', {}, ed.wsum ? `${ed.wsum > 0 ? '+' : ''}${ed.wsum}` : `${step}% / CLICK`));
@@ -423,9 +468,10 @@
           }))))),
         h('div', { class: 'kp panel' },
           h('div', { class: 'hd' }, `${sel.length} SELECTED`, avgEl),
-          h('div', { class: 'ent', title: 'Type on the keyboard: numbers, A or @, T thru, F full, O out, + and −, Enter. Backspace clears one, Shift+Backspace or Esc clears the line.' },
-            (ed.kp || []).length ? ed.kp.join(' ') : sel.length ? '@ _' : '_'),
-          h('div', { class: 'pad3' }, ['7', '8', '9', '4', '5', '6', '1', '2', '3', 'THRU', '0', '@', '+', '-', 'FULL', 'CLR', 'OUT', 'ENTER'].map(kb)),
+          h('div', { class: 'ent' + (kbFocus() ? '' : ' nofocus'), title: 'ETC Eos keyboard shortcuts work here: digits, A @, T Thru, F Full, O Out, = +, - −, Shift= +%, Shift- −%, Enter, Backspace Clear, Shift+Backspace clear line, Page Up Last, Page Down Next, Ctrl+L Select Last.' },
+            (ed.kp || []).length ? ed.kp.map(t => t === '-' ? '−' : t === '-%' ? '−%' : t).join(' ') : sel.length ? '@ _' : '_',
+            kbFocus() ? null : h('small', {}, 'CLICK HERE FOR KEYBOARD')),
+          h('div', { class: 'pad4 kpad' }, ['7', '8', '9', 'THRU', '4', '5', '6', '@', '1', '2', '3', 'FULL', 'CLR', '0', '+', 'OUT', 'LAST', 'NEXT', '-', 'ENTER', '+%', '-%'].map(kb)),
           h('div', { class: 'seg fc' }, h('button', { class: ed.fine ? 'sel' : '', onclick: () => { ed.fine = true; store.set('lx2.wheelFine', 1); schedule(); } }, 'FINE 1%'),
             h('button', { class: ed.fine ? '' : 'sel', onclick: () => { ed.fine = false; store.set('lx2.wheelFine', 0); schedule(); } }, 'COARSE 5%')),
           h('div', { class: 'whl' + (sel.length ? '' : ' off'), title: 'Drag up/down or left/right, or scroll, to trim the selection. Arrow keys work too.',
@@ -441,10 +487,28 @@
   // with −; with no targets the selection is used. FULL and OUT finish the command at once, as on Eos.
   // Targets with no @ just select, as Eos selects channels. After @, "+ n" and "− n" trim up or down.
   ed.fine = store.get('lx2.wheelFine') === '1';
+  // Keys as ETC's Eos Family hotkeys page lists them, shown on the keypad.
+  const KEYCAP = { '@': 'A', THRU: 'T', FULL: 'F', OUT: 'O', '+': '=', '-': '-', '+%': '⇧=', '-%': '⇧-', CLR: '⌫', ENTER: '↵', LAST: 'PGUP', NEXT: 'PGDN' };
+  const KEYNAME = { '@': 'A (or @ or *)', THRU: 'T', FULL: 'F', OUT: 'O', '+': '= (or +)', '-': '-', '+%': 'Shift =', '-%': 'Shift -', CLR: 'Backspace (Shift+Backspace clears the line)', ENTER: 'Enter', LAST: 'Page Up', NEXT: 'Page Down' };
+  const PCT = 10; // what +% and −% move by
+  const kbFocus = () => { try { return document.hasFocus(); } catch { return true; } };
+  window.addEventListener('focus', () => { if (lx.page === 'edit') schedule(); });
+  window.addEventListener('blur', () => { if (lx.page === 'edit') schedule(); });
+  const selNums = () => (ed.glist || []).filter(e => ed.gsel?.has(e.key)).map(e => e.num);
+  const selectNums = nums => { const list = ed.glist || []; const pick = list.filter(e => nums.includes(e.num)); if (!pick.length) return; ed.lastSel = [...(ed.gsel || [])]; ed.gsel = new Set(pick.map(e => e.key)); ed.group = pick[0].ids[0]; };
   function kpKey(t) {
     const k = ed.kp ||= [];
     ed.kpHit = { t, at: Date.now() }; setTimeout(schedule, 200);
     const last = k[k.length - 1];
+    const n = (ed.glist || []).length;
+    if (t === 'NEXT' || t === 'LAST') {
+      // Eos Next / Last: step the selection to the following or previous number.
+      const cur = selNums(), from = cur.length ? (t === 'NEXT' ? Math.max(...cur) : Math.min(...cur)) : 0;
+      if (n) selectNums([(((from - 1 + (t === 'NEXT' ? 1 : -1)) % n) + n) % n + 1]);
+      k.length = 0; schedule(); return;
+    }
+    if (t === 'SELLAST') { if (ed.lastSel) { const was = [...(ed.gsel || [])]; ed.gsel = new Set(ed.lastSel); ed.lastSel = was; } schedule(); return; }
+    if (t === '+%' || t === '-%') { const i = k.indexOf('@'); if (i >= 0) k.length = i; k.push('@', t === '+%' ? '+' : '-', String(PCT)); runKp(); schedule(); return; }
     if (/^\d$/.test(t)) { if (/^\d+$/.test(last || '')) k[k.length - 1] = String(Number(last + t)).slice(0, 3); else k.push(t); }
     else if (t === 'CLR') k.pop();
     else if (t === 'CLRALL') k.length = 0;
@@ -470,7 +534,9 @@
       }
     }
     if (!targets.size) { lx.toast('NOTHING SELECTED', true); return; }
-    ed.gsel = new Set([...targets].map(e => e.key)); ed.group = [...targets][0].ids[0];
+    const keys = [...targets].map(e => e.key);
+    if (keys.join() !== [...(ed.gsel || [])].join()) ed.lastSel = [...(ed.gsel || [])];
+    ed.gsel = new Set(keys); ed.group = [...targets][0].ids[0];
     if (at < 0) return;
     const r = right.join(' ');
     const m = r.match(/^(FULL|OUT|[+-]?\s*\d+)$/);
@@ -478,17 +544,40 @@
     for (const e of targets) eSet(e, r === 'FULL' ? 100 : r === 'OUT' ? 0 : /^[+-]/.test(r) ? clamp100(eLevel(e) + Number(r.replace(/\s/g, ''))) : clamp100(r));
     lx.toast(`${targets.size} GROUP${targets.size > 1 ? 'S' : ''} @ ${r}`);
   }
-  // The computer keyboard drives the grid keypad with Eos's own keyboard letters.
-  document.addEventListener('keydown', ev => {
+  // The computer keyboard drives the grid keypad with the ETC Eos Family hotkeys (ETC's Hotkeys page):
+  // digits, A/@/* At, T Thru, F Full, O Out, = or + plus, - minus, Shift = +%, Shift - −%, Enter, Backspace Clear,
+  // Shift+Backspace or Ctrl+Alt+Backspace Clear Command Line, Page Up Last, Page Down Next, Ctrl+L Select Last.
+  // Esc also clears the line, and the arrow keys turn the level wheel.
+  lx.gridKey = ev => {
+    const k = ev.key, ca = ev.ctrlKey && ev.altKey, plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+    if (k === 'Backspace') return ev.shiftKey || ca ? 'CLRALL' : plain ? 'CLR' : null;
+    if (ca && (k === '=' || k === '+')) return '+%';
+    if (ca && (k === '-' || k === '_')) return '-%';
+    if (ev.ctrlKey && !ev.altKey && (k === 'l' || k === 'L')) return 'SELLAST';
+    if (!plain) return null;
+    if (/^[0-9]$/.test(k)) return k;
+    if (k === 'a' || k === 'A' || k === '@' || k === '*') return '@';
+    if (k === 't' || k === 'T') return 'THRU';
+    if (k === 'f' || k === 'F') return 'FULL';
+    if (k === 'o' || k === 'O') return 'OUT';
+    if (k === '=') return '+';
+    if (k === '+') return ev.shiftKey && ev.code === 'Equal' ? '+%' : '+';
+    if (k === '-') return '-';
+    if (k === '_') return '-%';
+    if (k === 'Enter') return 'ENTER';
+    if (k === 'Escape') return 'CLRALL';
+    if (k === 'PageUp') return 'LAST';
+    if (k === 'PageDown') return 'NEXT';
+    return null;
+  };
+  window.addEventListener('keydown', ev => {
     if (lx.page !== 'edit' || lx.editLayout !== 'grid' || !ed.glist) return;
-    if (ev.target?.closest?.('input,select,textarea') || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-    const k = ev.key;
-    const t = /^[0-9]$/.test(k) ? k : k === '@' || k === 'a' || k === 'A' ? '@' : k === 't' || k === 'T' ? 'THRU' : k === 'f' || k === 'F' ? 'FULL' : k === 'o' || k === 'O' ? 'OUT'
-      : k === '+' || k === '=' ? '+' : k === '-' || k === '_' ? '-' : k === 'Enter' ? 'ENTER' : k === 'Backspace' ? (ev.shiftKey ? 'CLRALL' : 'CLR') : k === 'Escape' ? 'CLRALL' : null;
-    if (t) { ev.preventDefault(); kpKey(t); return; }
-    const n = k === 'ArrowUp' || k === 'ArrowRight' ? 1 : k === 'ArrowDown' || k === 'ArrowLeft' ? -1 : 0;
+    if (ev.target?.closest?.('input,select,textarea,[contenteditable]')) return;
+    const t = lx.gridKey(ev);
+    if (t) { ev.preventDefault(); ev.stopPropagation(); kpKey(t); return; }
+    const n = !ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === 'ArrowUp' || ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowDown' || ev.key === 'ArrowLeft' ? -1 : 0);
     if (n) { ev.preventDefault(); lx.gridTurn?.(n); }
-  });
+  }, true);
   // Command line for layout B. Targets: row numbers, "a thru b", or words from a group name; "+" joins targets.
   function command(text, list) {
     const m = String(text).trim().match(/^(.+?)\s*(?:@|at)\s*(full|fl|out|[+-]?\d+)$/i);
@@ -541,6 +630,9 @@
     if (ed.group && !groups.includes(ed.group)) ed.group = null;
     const fx = ed.group ? fixturesIn(ed.group) : [];
     const lk = looks.find(l => l.name === ed.look);
+    // On-air edit lock: the controller ends a preview when the space goes on air and refuses a new one.
+    if (S.onAir && ed.preview) ed.preview = false;
+    const held = (S.held || []).find(x => x.look === ed.look);
     const sel = h('select', { onchange: async e => { if (ed.preview) await setPreview(false); ed.space = e.target.value; ed.group = null; await loadPatch(ed.space); await loadLook(null); schedule(); } },
       lx.state.spaces.map(s => h('option', { value: s.id, selected: s.id === ed.space }, s.name)));
     const nm = h('input', { placeholder: 'name', size: 12 }), lb = h('input', { placeholder: 'label', size: 14 }), fd = h('input', { type: 'number', value: ed.def.fade ?? 3, min: 0, max: 60, step: 0.5, style: { width: '60px' } });
@@ -552,17 +644,26 @@
         h('div', { class: 'lklist' },
           h('button', { class: !ed.look ? 'sel' : '', onclick: () => loadLook(null).then(schedule) }, h('span', {}, '+ NEW'), h('span', { class: 'mut' }, '')),
           looks.map(l => h('button', { class: ed.look === l.name ? 'sel' : '', onclick: () => loadLook(l.name).then(schedule) },
-            h('span', {}, l.label), h('span', { class: 'mut' }, [S.look === l.name || S.stack?.includes(l.name) ? 'LIVE ' : '', l.layer ? l.layer.slice(0, 3).toUpperCase() + ' ' : '', l.recorded ? 'REC' : `v${l.version}`].join('')))))),
+            h('span', {}, l.label,
+              S.look === l.name || S.stack?.includes(l.name) ? h('span', { class: 'tag live', style: { marginLeft: '6px' } }, S.fading && S.look === l.name ? 'FADING' : 'LIVE') : null),
+            h('span', { class: 'mut' }, [(S.held || []).some(x => x.look === l.name) ? 'HELD ' : '', l.layer ? l.layer.slice(0, 3).toUpperCase() + ' ' : '', l.recorded ? `REC v${l.version}` : `v${l.version}`].join('')))))),
       h('div', { class: 'col' },
         h('div', { class: 'hd' }, ed.look ? `${(lk?.label || ed.look).toUpperCase()}` : 'NEW LOOK', h('span', { id: 'edmod', class: 'tag man', hidden: !ed.dirty, title: 'Manual data: changed here, not recorded yet' }, 'MANUAL'),
-          ed.preview ? h('span', { class: 'tag prev' }, 'PREVIEW LIVE') : null,
+          ed.preview ? h('span', { class: 'tag prev', title: 'Your unrecorded levels are on output now' }, 'PREVIEW ON OUTPUT')
+            : h('span', { class: 'tag', title: 'Edits stay off output until PREVIEW, UPDATE on a live look (off air), or FIRE' }, 'BLIND'),
+          ed.look && (S.look === ed.look || S.stack?.includes(ed.look)) ? h('span', { class: 'tag live', title: 'This look is on output' }, S.fading && S.look === ed.look ? 'FADING' : `LIVE v${lk?.version ?? ''}`) : null,
+          held ? h('span', { class: 'tag warn', title: `Output still has v${held.onOutput}; v${held.saved} goes out when the look is fired` }, `HELD v${held.onOutput} ON OUTPUT`) : null,
           h('span', { class: 'r' }, `${Object.keys(ed.def.channels).length} ADDR · ${groups.length} GROUPS`)),
         h('div', { class: 'row', style: { marginBottom: '10px' } },
-          h('button', { class: ed.preview ? 'on' : '', onclick: () => setPreview(!ed.preview) }, ed.preview ? 'PREVIEW OFF' : 'PREVIEW'),
+          h('button', { class: ed.preview ? 'on' : '', disabled: S.onAir && !ed.preview, title: S.onAir ? 'On air: Edit changes stay off output until you fire the look' : '', onclick: () => setPreview(!ed.preview) }, S.onAir ? 'PREVIEW LOCKED' : ed.preview ? 'PREVIEW OFF' : 'PREVIEW'),
           h('button', { disabled: !ed.dirty, onclick: () => { ed.def = JSON.parse(JSON.stringify(ed.base)); ed.def.channels ||= {}; ed.def.groups ||= {}; ed.dirty = false; pushPreview(); schedule(); } }, 'REVERT'),
-          ed.look ? h('button', { onclick: () => lx.fire(ed.space, ed.look) }, 'FIRE') : null,
-          S.onAir ? h('span', { class: 'tag air' }, 'ON AIR') : null,
+          ed.look ? h('button', { id: 'firebtn', class: `fire${ed.firing ? ' ' + ed.firing.state : ''}${S.onAir ? ' air' : ''}`, title: S.onAir ? 'On air: asks first, then sends the recorded look to output' : 'Send the recorded look to output with its fade',
+            disabled: ed.firing?.state === 'arm', onclick: () => fireEdit(S, lk, fd.value) }, ed.firing?.state === 'arm' ? 'FIRING…' : ed.firing?.state === 'fade' ? 'FADING' : S.onAir ? 'FIRE ON AIR' : 'FIRE') : null,
+          S.onAir ? h('span', { class: 'tag air', title: 'Saves are kept, but output keeps the fired version until the look is fired again' }, 'ON AIR · EDIT LOCKED') : null,
           layoutSwitch()),
+        ed.look && ed.firing && ed.firing.look === ed.look ? h('div', { id: 'fbar', class: `fbar ${ed.firing.state}` }, h('i', { style: { width: `${(fireP(ed.firing) * 100).toFixed(1)}%` } }),
+          h('span', {}, ed.firing.state === 'arm' ? 'FIRING…' : ed.firing.state === 'done' ? `LIVE v${ed.firing.version ?? ''}` : 'FADING')) : null,
+        h('div', { class: 'ehint' }, h('b', {}, 'PREVIEW'), ' unrecorded edits on output, off air only · ', h('b', {}, 'UPDATE / RECORD'), ' save the look · ', h('b', {}, 'FIRE'), ' send the recorded look to output'),
         groupArea(groups), paramBlock(fx)),
       h('div', { class: 'col' },
         h('div', { class: 'panel form' },
@@ -580,8 +681,8 @@
           lk?.recorded ? h('button', { class: 'danger', onclick: () => del(ed.look) }, 'DELETE') : h('div', { class: 'mut', style: { fontSize: '11px' } }, 'STATION FILE LOOK. UPDATE ONLY.')) : null,
         ed.look ? h('div', { class: 'panel', style: { marginTop: '10px' } },
           h('div', { class: 'hd' }, 'HISTORY'),
-          !ed.hist ? h('div', { class: 'mut' }, '…') : h('table', { class: 't' }, h('tbody', {}, (ed.hist.versions || []).slice().reverse().map(v =>
-            h('tr', {}, h('td', {}, `v${v.version}`), h('td', { class: 'dim' }, (v.by || '') + (v.note ? ` · ${v.note}` : '')),
+          !ed.hist ? h('div', { class: 'mut' }, '…') : h('table', { class: 't' }, h('tbody', {}, (ed.hist.versions || []).slice().reverse().map(x => ({ ...x, version: x.version ?? x.v })).map(v =>
+            h('tr', {}, h('td', {}, `v${v.version}`), h('td', { class: 'dim', title: v.at || '' }, (v.by || '') + (v.note ? ` · ${v.note}` : '')),
               h('td', {}, v.version === ed.hist.current ? h('span', { class: 'tag live' }, 'CUR') : h('button', { style: { padding: '3px 8px' }, onclick: async () => {
                 if (await lx.confirm(`ROLL ${ed.look.toUpperCase()} BACK TO v${v.version}?`, 'ROLLBACK')) { await lx.act(`/api/spaces/${ed.space}/looks/${ed.look}/rollback`, { version: v.version }); await loadLook(ed.look); schedule(); }
               } }, 'ROLLBACK'))))))) : null)));

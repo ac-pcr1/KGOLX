@@ -303,6 +303,19 @@ route('GET', '/api/dial/push', (q) => {
   return submit({ op: 'fire', space: r.item.space, look: r.item.look, override: q.get('override') === '1', source: 'companion', by: qby(q) });
 });
 route('GET', '/api/companion-dial/:dial', (q, p) => { const r = dialStep(engine.state(), p.dial, dialPos[p.dial], 0); return { __text: dialText(r) }; });
+// Shared rundown: the cue list every panel, the Stream Deck and PCR triggers use. GO fires NEXT and moves it on.
+route('GET', '/api/rundown', () => engine.rundownState());
+route('POST', '/api/rundown', (q, p, b) => submit({ op: 'rundown', rows: b.rows ?? null, source: 'panel', by: by(b) }));
+route('POST', '/api/rundown/cue', (q, p, b) => submit({ op: 'rundownCue', row: b.row, step: b.step, source: 'panel', by: by(b) }));
+route('POST', '/api/rundown/go', (q, p, b) => submit({ op: 'rundownGo', row: b.row, override: !!b.override, source: panelSrc(b), by: by(b) }));
+// The same as GET for Companion or a playlist system that can only send URLs; on-air lockout applies (override=1 to confirm).
+route('GET', '/api/rundown/go', (q) => submit({ op: 'rundownGo', row: q.get('row') ? +q.get('row') : undefined, override: q.get('override') === '1', source: 'companion', by: qby(q) }));
+route('GET', '/api/rundown/next', (q) => submit({ op: 'rundownCue', step: 1, source: 'companion', by: qby(q) }));
+route('GET', '/api/rundown/back', (q) => submit({ op: 'rundownCue', step: -1, source: 'companion', by: qby(q) }));
+route('GET', '/api/companion-rundown', () => {
+  const r = engine.rundownState(), x = r.rows[r.next];
+  return { __text: x ? `NEXT ${r.next + 1}: ${engine.lookDef(x.space, x.look)?.label || x.look}` : 'NO RUNDOWN' };
+});
 // Companion text for the leader/follower state of this copy, e.g. on a status button.
 route('GET', '/api/companion-peer', () => {
   const st = peer.status();
