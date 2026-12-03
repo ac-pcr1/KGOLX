@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LX status</title>
+<style>
+:root{--bg:#0e1014;--p:#161a20;--p2:#1c2027;--tx:#e8eaed;--mut:#8b93a1;--live:#3ecf6e;--air:#ff4d4d;--warn:#ffb020;--line:#262b33;--accent:#4da3ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:13px system-ui,sans-serif;padding:14px}
+header{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+h1{font-size:17px;margin:0;letter-spacing:.04em}h2{font-size:12px;margin:0 0 8px;color:var(--mut);letter-spacing:.08em;font-weight:600}
+.mut{color:var(--mut)}.tag{font:11px ui-monospace,Menlo,monospace;border:1px solid var(--line);border-radius:4px;padding:2px 6px}
+.tag.ok{color:var(--live);border-color:var(--live)}.tag.bad{color:var(--air);border-color:var(--air)}.tag.warn{color:var(--warn);border-color:var(--warn)}.tag.air{background:var(--air);color:#111;border-color:var(--air)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px}
+.panel{background:var(--p);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+table{width:100%;border-collapse:collapse;font:12px ui-monospace,Menlo,monospace}th{text-align:left;color:var(--mut);font-weight:500;padding:4px 6px;border-bottom:1px solid var(--line)}
+td{padding:4px 6px;border-bottom:1px solid var(--p2);vertical-align:top}tr.bad td{color:var(--air)}tr.warn td{color:var(--warn)}
+.sp{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--p2)}.sp b{font-weight:600}
+.live{color:var(--live)}.scroll{max-height:60vh;overflow:auto}
+</style></head><body>
+<header><h1 id="title">LX STATUS</h1><span id="role" class="tag">…</span><span id="peer" class="tag">…</span><span class="mut" id="at"></span>
+<span class="mut" style="margin-left:auto">Read only. Open to the control room; nothing here changes the lighting.</span></header>
+<div class="grid">
+  <div class="panel"><h2>SPACES</h2><div id="spaces"></div></div>
+  <div class="panel"><h2>sACN BY UNIVERSE</h2><table><thead><tr><th>U</th><th>SPACE</th><th>THIS COPY</th><th>OTHERS SEEN</th><th>WINS</th></tr></thead><tbody id="unis"></tbody></table>
+    <div class="mut" id="unote" style="margin-top:6px"></div></div>
+  <div class="panel"><h2>INPUTS AND TALLY OUT</h2><table><tbody id="inputs"></tbody></table></div>
+  <div class="panel" style="grid-column:1/-1"><h2>TRIGGERS: WHAT FIRED WHAT</h2><div class="mut" id="tfrom" style="margin-bottom:6px"></div>
+    <div class="scroll"><table><thead><tr><th>TIME</th><th>FROM</th><th>INPUT</th><th>SENT BY</th><th>DID</th></tr></thead><tbody id="trig"></tbody></table></div></div>
+</div>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const ago = t => { if (!t) return 'never'; const s = Math.round((Date.now() - (typeof t === 'number' ? t : Date.parse(t))) / 1000); return s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`; };
+async function poll() {
+  try {
+    const r = await fetch('/api/status'); const s = await r.json();
+    const name = (s.product?.name || 'LX').toUpperCase();
+    document.title = `${name} status`; $('title').textContent = `${name} STATUS · ${(s.station?.name || '').toUpperCase()}`;
+    if (s.product?.colour) document.documentElement.style.setProperty('--accent', s.product.colour);
+    $('role').textContent = `COPY ${s.node} · ${s.role.toUpperCase()}`; $('role').className = 'tag ' + (s.role === 'leader' ? 'ok' : s.role === 'syncing' ? 'warn' : '');
+    const p = s.peer;
+    $('peer').textContent = p.standalone ? 'NO PEER CONFIGURED' : p.peer?.ok ? `PEER ${p.peer.node || ''} ${String(p.peer.role || '').toUpperCase()} · ${p.peer.rttMs ?? '?'} ms` : `PEER DOWN${p.peer?.error ? ' · ' + p.peer.error : ''}`;
+    $('peer').className = 'tag ' + (p.standalone ? '' : p.peer?.ok ? 'ok' : 'bad');
+    $('at').textContent = `updated ${new Date(s.time).toLocaleTimeString()}`;
+    $('spaces').innerHTML = s.spaces.map(x => `<div class="sp"><span><b>${esc(x.name)}</b> <span class="mut">U ${x.universes.join(',')}</span></span>
+      <span>${x.onAir ? '<span class="tag air">ON AIR</span> ' : ''}${x.panic ? '<span class="tag warn">WORK LIGHT</span> ' : ''}${x.preview ? '<span class="tag warn">PREVIEW</span> ' : ''}<span class="${x.live === 'Off' ? 'mut' : 'live'}">${esc(x.live)}</span>
+      ${x.tsl && x.tsl.protocol !== 'off' && x.tsl.host ? `<span class="mut"> · TSL ${esc(x.tsl.version)} #${x.tsl.index}</span>` : ''}</span></div>`).join('');
+    $('unis').innerHTML = s.universes.map(u => `<tr class="${u.warning ? 'bad' : ''}"><td>${u.universe}</td><td>${esc(u.spaces.join(', '))}</td>
+      <td>${u.sending ? `${esc(u.sending.source)} @ ${u.sending.priority}` : '<span class="mut">not sending</span>'}${u.setting.set ? ' <span class="tag">SET</span>' : ''}</td>
+      <td>${u.others.length ? u.others.map(o => `${esc(o.source)} @ ${o.priority}`).join('<br>') : '<span class="mut">none</span>'}</td><td>${esc(u.winner || '—')}${u.warning ? `<br>${esc(u.warning)}` : ''}</td></tr>`).join('');
+    $('unote').textContent = `Normal ${s.universes[0]?.setting.priority ?? 150}; this copy goes ${s.universes[0] ? s.universes[0].setting.panic - s.universes[0].setting.priority : 50} higher in work light, the backup copy ${s.universes[0] ? s.universes[0].setting.priority - s.universes[0].setting.backup : 10} lower.`;
+    const inp = s.inputs || {}, rows = [];
+    if (inp.rosstalk) rows.push(['RossTalk TCP ' + inp.rosstalk.port, inp.rosstalk.listening ? `${inp.rosstalk.clients} connected · last ${ago(inp.rosstalk.last)}${inp.rosstalk.lastText ? ` "${inp.rosstalk.lastText}"` : ''}` : inp.rosstalk.error || 'not listening', inp.rosstalk.listening]);
+    if (inp.closures) rows.push(['Closures UDP ' + inp.closures.port, inp.closures.listening ? `last ${ago(inp.closures.last)}` : inp.closures.error || 'not listening', inp.closures.listening]);
+    if (s.tsl?.disabled) rows.push(['TSL UMD', 'off (--no-tsl)', true]);
+    else {
+      const d = Object.entries(s.tsl?.destinations || {});
+      if (!d.length) rows.push(['TSL UMD', s.tsl?.sending ? 'no destinations set (Setup > TALLY)' : 'the leading copy sends it', true]);
+      for (const [k, v] of d) { const [proto, host, port, ver, , idx] = k.split('|'); rows.push([`TSL ${ver} ${proto.toUpperCase()} ${host}:${port} #${idx}`, v.ok ? `"${v.text}" · ${ago(v.at)}` : v.error, v.ok]); }
+    }
+    $('inputs').innerHTML = rows.map(([a, b, ok]) => `<tr class="${ok ? '' : 'bad'}"><td>${esc(a)}</td><td>${esc(b)}</td></tr>`).join('');
+    $('tfrom').textContent = s.triggersFrom !== s.node ? `From the leading copy (${s.triggersFrom}).` : `Newest first. ${s.triggers.length} shown.`;
+    $('trig').innerHTML = s.triggers.map(t => `<tr class="${t.ok ? '' : 'warn'}"><td>${new Date(t.t).toLocaleTimeString()}</td><td>${esc(t.source)}</td><td>${esc(t.input)}</td><td>${esc(t.by)}</td>
+      <td>${esc(t.did.map(d => d.text).join('; ') || t.message || 'nothing')}</td></tr>`).join('') || '<tr><td colspan="5" class="mut">No triggers yet.</td></tr>';
+  } catch (e) { $('role').textContent = 'NO CONNECTION'; $('role').className = 'tag bad'; }
+  setTimeout(poll, 1000);
+}
+poll();
+</script>
+</body></html>

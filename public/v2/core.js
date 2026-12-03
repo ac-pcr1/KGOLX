@@ -113,8 +113,8 @@
 
   // ---------- shell ----------
   const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['log', 'LOG']];
-  const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['playback', 'PLAYBACK'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
-  const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'playback', 'sacn', 'setup']);
+  const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['playback', 'PLAYBACK'], ['tally', 'TALLY'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
+  const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'playback', 'tally', 'sacn', 'setup']);
   lx.lockProgrammer = (msg, { tellServer = false } = {}) => {
     if (backend.demo) return;
     if (tellServer && lx.prog.key) backend.call('POST', '/api/setup/lock', {}).catch(() => {});
@@ -132,6 +132,7 @@
         h('span', { class: 'brand' }, title),
         h('span', { class: 'stn' }, lx.state?.station?.name || ''),
         h('nav', { id: 'nav' }, nav.map(([id, l]) => h('button', { 'data-p': id, onclick: () => go(id) }, l)),
+          backend.demo ? null : h('a', { class: 'navlink', href: '/status', target: '_blank', title: 'Read-only status: sACN sources and priorities, which copy leads, inputs, tally and what each trigger fired' }, 'STATUS'),
           lx.prog.ok && !backend.demo ? h('button', { class: 'lock', title: 'Leave programmer mode on this tab', onclick: () => lx.lockProgrammer(null, { tellServer: true }) }, 'LOCK') : null),
         h('div', { id: 'stat' }),
         lx.prog.ok ? h('span', { id: 'prog', title: 'Programmer mode: Setup screens open on this tab' }, 'PROGRAMMER') : null,

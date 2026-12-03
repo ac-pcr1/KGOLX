@@ -88,5 +88,31 @@
     return { pos: i, item: L[i], count: L.length };
   }
   const dialText = (r) => !r.item ? '-' : `${r.item.label}${r.item.live ? ' · LIVE' : ''}`;
-  globalThis.LXDeckMap = { COLS, ROWS, KEYS, PAGE_KEY, AIR_KEY, BO_KEY, DIALS, dialList, dialStep, dialText, deckPages, dialUrls, studioOf };
+  // Companion feedback: one flat set of variables, so a key lights from what is live on the controller (whoever fired
+  // it), not from the last press. <space>__<look> and <space>__fx_<hit> are 1 while that look or hit is live.
+  function companionVars(st) {
+    const v = {};
+    for (const S of st.spaces) {
+      const id = S.id;
+      v[`${id}_look`] = S.look || '';
+      v[`${id}_label`] = S.panic ? 'WORK LIGHT' : S.chase ? `FX ${S.chase.label}` : S.look && S.look !== 'off' ? (S.lookLabel || label(S, S.look)) : 'OFF';
+      v[`${id}_live`] = (S.stack?.length ? S.stack : S.look ? [S.look] : []).join('+');
+      v[`${id}_onair`] = S.onAir ? 1 : 0;
+      v[`${id}_panic`] = S.panic ? 1 : 0;
+      v[`${id}_fx`] = S.chase?.name || '';
+      v[`${id}_fx_sec`] = S.chase?.remainingSec ?? '';
+      for (const l of S.looks) v[`${id}__${l.name}`] = !S.panic && isLive(S, l.name) && l.name !== 'off' ? 1 : 0;
+      for (const x of S.hits || []) v[`${id}__fx_${x.name}`] = S.chase?.name === x.name ? 1 : 0;
+    }
+    return v;
+  }
+  function tally(st, space, name, kind = 'look') {
+    const S = st.spaces.find(s => s.id === space);
+    if (!S) return null;
+    if (kind === 'fx') return S.chase?.name === name ? 1 : 0;
+    if (kind === 'onair') return S.onAir ? 1 : 0;
+    if (kind === 'panic') return S.panic ? 1 : 0;
+    return !S.panic && name !== 'off' && isLive(S, name) ? 1 : 0;
+  }
+  globalThis.LXDeckMap = { COLS, ROWS, KEYS, PAGE_KEY, AIR_KEY, BO_KEY, DIALS, dialList, dialStep, dialText, deckPages, dialUrls, studioOf, companionVars, tally };
 })();

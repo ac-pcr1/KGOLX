@@ -36,6 +36,8 @@ export function createDemoBackend(config, library = {}) {
     // Setup (programmer): the demo page is always in programmer mode, so these need no key here.
     ['GET', /^\/api\/setup\/whoami$/, () => ({ ok: true, programmer: true, enabled: true, pinSet: true, demo: true })],
     ['POST', /^\/api\/setup\/(lock|unlock|pin)$/, () => ({ ok: true, programmer: true, message: 'The demo has no PIN' })],
+    ['GET', /^\/api\/setup\/tsl$/, () => ({ ok: true, spaces: engine.tslConfigs(), status: {}, sending: false })],
+    ['POST', /^\/api\/setup\/tsl\/([^/]+)$/, (b, m) => engine.setTsl(m[1], b.tsl ?? null, { by: 'Programmer' })],
     ['GET', /^\/api\/setup\/universes$/, () => ({ ok: true, priorities: engine.universePriorities() })],
     ['POST', /^\/api\/setup\/universe\/(\d+)\/priority$/, (b, m) => engine.setUniversePriority(Number(m[1]), b.priority ?? null, { by: 'Programmer' })],
     ['GET', /^\/api\/setup\/([^/]+)\/rig$/, (b, m) => engine.rigState(m[1])],

@@ -5,7 +5,26 @@ import { handleRossTalk, handleClosure } from './triggers.js';
 // cmd = { op, ...args, source, by, broadcast? }
 //   broadcast: true marks an input that reaches both copies at once (RossTalk over TCP, closures over
 //   UDP). Those are matched between the copies instead of being forwarded.
+// Commands that come from a trigger (a switcher, a closure, Companion, a panel button) go in the trigger-to-look log
+// with the input that sent them and what they did.
+const TRIGGER_OPS = new Set(['fire', 'onair', 'panic', 'release', 'chase', 'stopChase', 'rundownGo', 'rundownCue', 'rosstalk', 'closure']);
+export function describeInput(cmd) {
+  const src = cmd.source || 'api';
+  const input = cmd.op === 'rosstalk' ? `RossTalk "${String(cmd.text || '').slice(0, 80)}"`
+    : cmd.op === 'closure' ? `Closure ${cmd.n} ${cmd.state === 'open' ? 'open' : 'close'}`
+    : `${{ companion: 'Companion', panel: 'Panel', rundown: 'Rundown', api: 'API', system: 'System' }[src] || src} ${cmd.op}${cmd.look ? ` ${cmd.look}` : cmd.chase ? ` ${cmd.chase}` : cmd.op === 'onair' ? (cmd.on ? ' on' : ' off') : ''}${cmd.space ? ` (${cmd.space})` : ''}`;
+  return { source: cmd.op === 'rosstalk' || cmd.op === 'closure' ? cmd.op : src, input, by: String(cmd.by || src).slice(0, 60) };
+}
 export function execCommand(engine, triggers, cmd, ctx = {}) {
+  if (!TRIGGER_OPS.has(cmd.op) || !engine.beginTrigger) return runCommand(engine, triggers, cmd, ctx);
+  const prev = engine.beginTrigger();
+  let r, err;
+  try { r = runCommand(engine, triggers, cmd, ctx); } catch (e) { err = e; }
+  engine.endTrigger(prev, describeInput(cmd), r, err);
+  if (err) throw err;
+  return r;
+}
+function runCommand(engine, triggers, cmd, ctx) {
   const o = { source: cmd.source || 'api', by: cmd.by || cmd.source || 'api', override: !!cmd.override };
   switch (cmd.op) {
     case 'fire': return engine.fire(cmd.space, cmd.look, { ...o, fade: cmd.fade });
@@ -35,6 +54,7 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
     case 'deleteLook': return engine.deleteLook(cmd.space, cmd.look, { by: o.by });
     case 'rollback': return engine.rollback(cmd.space, cmd.look, cmd.version, { by: o.by });
     case 'universePriority': return engine.setUniversePriority(cmd.universe, cmd.priority ?? null, { by: o.by });
+    case 'tsl': return engine.setTsl(cmd.space, cmd.tsl ?? null, { by: o.by });
     case 'programmerPin': return engine.setProgrammerPin(cmd.access || null, { by: o.by });
     case 'rig': return engine.editRig(cmd.space, cmd.action, cmd.args || {}, { by: o.by, override: o.override });
     case 'chase': return engine.fireChase(cmd.space, cmd.chase, { ...o, loop: cmd.loop });

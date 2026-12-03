@@ -29,6 +29,13 @@ const round1 = v => Math.round(v * 10) / 10;
 // unless the look says htp. Submasters, when they come, are meant to default to htp.
 export const LOOK_PRIORITY_DEFAULT = 5;
 export const lookPriority = d => (Number.isInteger(d?.priority) ? d.priority : LOOK_PRIORITY_DEFAULT);
+// A TSL UMD destination, tidied: UDP by default, TSL 3.1 unless "5".
+export function normTsl(c = {}) {
+  const protocol = ['udp', 'tcp', 'off'].includes(String(c.protocol).toLowerCase()) ? String(c.protocol).toLowerCase() : 'udp';
+  const version = String(c.version) === '5' || String(c.version) === '5.0' ? '5' : '3.1';
+  return { protocol, host: String(c.host || '').trim(), port: Number(c.port) || (version === '5' ? 8900 : 4003), version,
+    index: Number.isInteger(Number(c.index)) ? Number(c.index) : 0, screen: Number(c.screen) || 0, label: c.label == null ? null : String(c.label).slice(0, 40) };
+}
 export const lookMerge = d => (d?.intensity === 'htp' ? 'htp' : 'ltp');
 
 // Piecewise-linear on log10(lux + 1), so dusk and night get most of the resolution.
@@ -57,6 +64,7 @@ export class Engine {
     this.panel = resolvePanel(config);
     this.now = opts.now || (() => Date.now());
     this.onLog = opts.onLog || (() => {});
+    this.triggerLog = [];    // the last 300 triggers (RossTalk, closures, Companion, panel) and what each one fired
     this.onChange = opts.onChange || (() => {});
     this.persist = opts.persist || (() => {});
     // Rig edits (patch, groups, palettes) made on the Setup screens, kept per space beside the looks.
@@ -158,8 +166,43 @@ export class Engine {
   }
   log(type, data) {
     const entry = { t: new Date(this.now()).toISOString(), type, ...data };
+    if (this._cap && type !== 'trigger') this._cap.push(entry);
     this.onLog(entry);
     return entry;
+  }
+  // Trigger-to-look log: execCommand wraps each trigger so the log lines it causes are tied to the input that caused
+  // them, e.g. RossTalk "GPI 3" from 10.1.2.3 fired Studio Night, or was refused by the on-air lockout.
+  beginTrigger() { const prev = this._cap; this._cap = []; return prev; }
+  endTrigger(prev, input, result, err) {
+    const caused = this._cap || [];
+    this._cap = prev;
+    const name = id => this.spaces.get(id)?.cfg.name || id;
+    const look = (sp, n) => (n && this.spaces.has(sp) ? this.lookDef(sp, n)?.label || n : n);
+    const did = caused.map(e => {
+      const where = e.space === 'all' ? 'All spaces' : e.space ? name(e.space) : '';
+      switch (e.type) {
+        case 'fire': return { kind: 'fire', space: e.space, look: e.look, text: `${where}: ${look(e.space, e.look)}` };
+        case 'chase': return { kind: 'fx', space: e.space, chase: e.chase, text: `${where}: FX ${e.chase}` };
+        case 'onair': return { kind: 'onair', space: e.space, text: `${where}: ${e.on ? 'on air' : 'off air'}` };
+        case 'panic': return { kind: 'panic', space: e.space, text: `${where}: work light on` };
+        case 'release': return { kind: 'release', space: e.space, text: `${where}: work light off` };
+        case 'rundown': return { kind: 'rundown', text: 'Rundown changed' };
+        case 'refused': return { kind: 'refused', space: e.space, text: `${where ? where + ': ' : ''}refused (${e.reason})` };
+        case 'unmapped': return { kind: 'unmapped', text: 'Not mapped to anything' };
+        default: return null;
+      }
+    }).filter(Boolean);
+    const ok = !err && result?.ok !== false && !result?.refused && !did.some(d => d.kind === 'refused' || d.kind === 'unmapped');
+    const entry = { t: new Date(this.now()).toISOString(), ...input, ok, did,
+      ...(err || (!did.length && result?.message) ? { message: String(err?.message || result.message).slice(0, 160) } : {}) };
+    this.triggerLog.push(entry);
+    if (this.triggerLog.length > 300) this.triggerLog.splice(0, this.triggerLog.length - 300);
+    this.log('trigger', { source: input.source, input: input.input, by: input.by, ok, did: did.map(d => d.text).join('; ') || entry.message || 'nothing' });
+    return entry;
+  }
+  triggers(n = 100, { source = null } = {}) {
+    const l = source ? this.triggerLog.filter(e => e.source === source) : this.triggerLog;
+    return l.slice(-Math.max(1, Math.min(300, n))).reverse();
   }
   _touch(S) { S.lastActivity = this.now(); S.shutoffWarned = false; }
 
@@ -934,6 +977,40 @@ export class Engine {
     this.onRig(null);
     this.onChange('priority');
     return { ok: true, universe: u, ...now, message: `Universe ${u} now sends at ${now.priority} (panic ${now.panic}, backup ${now.backup})` };
+  }
+
+  // ---------- TSL UMD (tally text to the multiviewer) ----------
+  // Per space: {protocol: 'udp'|'tcp'|'off', host, port, version: '3.1'|'5', index, screen, label}. The station file's
+  // space "tsl" is the default; a programmer's Setup edit (rig._tsl) replaces it and goes to the peer copy.
+  tslConfig(spaceId) {
+    const S = this.space(spaceId);
+    const set = this.rig._tsl?.[S.id];
+    const c = set || S.cfg.tsl || null;
+    return c ? { ...normTsl(c), from: set ? 'setup' : 'station' } : null;
+  }
+  tslConfigs() { return Object.fromEntries([...this.spaces.keys()].map(id => [id, this.tslConfig(id)])); }
+  setTsl(spaceId, cfg, { by = 'Programmer' } = {}) {
+    const S = this.space(spaceId);
+    const all = { ...(this.rig._tsl || {}) };
+    let msg;
+    if (cfg == null) { delete all[S.id]; msg = `${S.cfg.name} tally back to the station file`; }
+    else {
+      const c = normTsl(cfg);
+      if (c.protocol !== 'off') {
+        if (!/^[A-Za-z0-9.-]{1,253}$/.test(c.host)) throw new Error('TSL host is an IP address or host name');
+        if (!(c.port >= 1 && c.port <= 65535)) throw new Error('TSL port is 1 to 65535');
+        if (!(c.index >= 0 && c.index <= (c.version === '5' ? 65534 : 126))) throw new Error(c.version === '5' ? 'TSL 5 index is 0 to 65534' : 'TSL 3.1 address is 0 to 126');
+      }
+      all[S.id] = c;
+      msg = c.protocol === 'off' ? `${S.cfg.name} tally off` : `${S.cfg.name} tally to ${c.host}:${c.port} (${c.protocol.toUpperCase()}, TSL ${c.version}, index ${c.index})`;
+    }
+    if (Object.keys(all).length) this.rig._tsl = all; else delete this.rig._tsl;
+    this._updateLooksTag();
+    this.persistRig(this.rig);
+    this.log('setup', { by, message: msg });
+    this.onRig(null);
+    this.onChange('tsl');
+    return { ok: true, space: S.id, tsl: this.tslConfig(S.id), message: msg };
   }
 
   // ---------- output ----------

@@ -251,3 +251,6 @@ dialog .m ul{margin:8px 0 0 18px;padding:0;font:12px var(--mono);max-height:240p
 .keypad button{padding:14px 0;font:600 18px var(--mono)}
 .pri{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 8px;font:11px var(--mono)}
 .pri input{padding:3px 5px;font:600 12px var(--mono)} .pri button{padding:4px 8px;font:11px var(--mono)}
+
+#nav a.navlink{font:inherit;color:var(--mut,#8b93a1);text-decoration:none;padding:6px 10px;border:1px solid transparent;border-radius:6px;font-size:12px;letter-spacing:.06em}
+#nav a.navlink:hover{color:inherit;border-color:var(--line,#262b33)}

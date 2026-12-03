@@ -202,6 +202,36 @@ node src/server.js --node=B --peer=http://LX-A:8080
   and check that on the real nodes, since this prototype has not been tested on them.
 - **Eos capture** stays as a tool: Looks & history > Capture from Eos still records a cue from Eos as a look.
 
+## Control room: tally, key feedback, status and the trigger log
+
+KGOLX sends its state back out, so the control room sees what is live without asking the lighting position.
+
+- **TSL UMD to the multiviewer.** Each space's live look as under-monitor text (`STUDIO: NIGHT + ATG`, `WORK LIGHT`,
+  `FX 49ERS`) with tallies: red on air, green live, amber work light. TSL 3.1 (18-byte packets, 16 characters; tally 1
+  on air, 2 live, 3 work light) or TSL 5.0 (UTF-16 text; left tally on air, right tally live or work light), over UDP or
+  TCP (TSL 5 over TCP is DLE/STX framed). Set per space in the station file (`"tsl": {"protocol": "udp", "host":
+  "10.0.0.50", "port": 4003, "version": "3.1", "index": 6, "label": "STUDIO"}`) or on Setup > TALLY, which replaces it on
+  both copies. Sent on every change and every 2 seconds; only the leading copy sends, so after a takeover the other
+  copy picks it up. `--no-tsl` turns it off.
+- **Stream Deck keys lit by the live look.** `GET /api/companion/vars` answers every space's live look, on air, work
+  light and hit as flat JSON (`main__night: 1`, `main_onair: 1`, `main_label: "NIGHT + ATG"`), and
+  `GET /api/companion/tally?space=main&look=night` (or `fx=niners`, or `what=onair|panic`) answers `1` or `0`. Poll either
+  from Companion's Generic HTTP module into a variable and add a "variable = 1" feedback per key, so a look fired from
+  the switcher, a closure or the panel lights its key too, not just the last press. `tools/companion-map.js` writes the
+  URL and variable for every key.
+- **Status page.** `http://<controller>:8080/status`, open to anyone with no PIN and read only: each space's live look
+  and on-air state; each universe's sACN priority from this copy, the other sACN sources seen on it and who wins (red
+  when another source outranks KGOLX); which copy leads and the peer link; the RossTalk and closure listeners; the TSL
+  destinations and the last text sent. STATUS in the panel's top bar opens it. JSON: `GET /api/status`.
+- **Trigger-to-look log.** Every input that can change the lighting (RossTalk lines and GPI/CC, contact closures,
+  Companion, panel buttons, the rundown) is logged with where it came from and what it did: `RossTalk "GPI 3" from
+  rosstalk 10.1.2.3: Studio: Night`, or `refused (on-air lockout)`, or `Not mapped to anything`. The status page shows
+  the last 50 (from the leading copy); `GET /api/triggers?n=100&source=closure`; each also goes to `data/events.log`
+  as a `trigger` line.
+
+There is deliberately no Live/Blind mode: KGOLX plays recorded looks for broadcast. EDIT is blind until PREVIEW, which
+puts the edit on output (off air only) before UPDATE or FIRE.
+
 ## Stream Deck through Companion
 
 Use Companion's **Generic HTTP** module pointed at the controller, one GET per button:
@@ -221,7 +251,7 @@ Use Companion's **Generic HTTP** module pointed at the controller, one GET per b
 
 The URLs are the same at every station, with that station's space ids (KFSN: `main` and `flashcam1`). `/api/chase` with no `space` uses the station's first space with hits. Add `&loop=1` to run any hit until stopped. For a button label that shows what's up, poll
 `http://CONTROLLER:8080/api/companion/main` (plain text such as `Night · ON AIR` or `FX: Sports FX · 14s`), and
-`/api/companion-peer` for which copy leads. Companion's own RossTalk listener also works: map `CC page/row/col` under
+`/api/companion-peer` for which copy leads. To light keys from what is live, see Control room above. Companion's own RossTalk listener also works: map `CC page/row/col` under
 `triggers.cc`. Either copy answers these; the follower passes them to the leader.
 
 ### Stream Deck Studio (1RU) map and dials

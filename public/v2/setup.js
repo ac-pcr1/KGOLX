@@ -475,4 +475,47 @@
             h('li', {}, 'Submasters are not built yet. When they are, they will default to HTP.'),
             h('li', {}, 'Each change saves a new version of the look, so it rolls back with it. On air, output keeps the old version until the look is fired again.'))))));
   });
+
+  // ---------- TALLY ----------
+  // TSL UMD to the multiviewer: each space's live look as under-monitor text, red tally on air, green live, amber work
+  // light. The leading copy sends; the station file gives the default, an edit here replaces it on both copies.
+  const tl = { data: null, loading: false, ver: 0, form: {} };
+  async function tload() { tl.loading = true; const r = await backend.call('GET', '/api/setup/tsl').catch(e => ({ ok: false, message: e.message })); tl.loading = false; tl.data = r; tl.ver++; lx.render(); }
+  lx.addPage('tally', 'TALLY', (root) => {
+    if (!tl.data && !tl.loading) tload();
+    if (!tl.data) return root.replaceChildren(h('div', { class: 'pad dim' }, 'LOADING…'));
+    const k = `tally|${tl.ver}`; if (root.dataset.k === k) return; root.dataset.k = k;
+    if (tl.data.ok === false) return root.replaceChildren(h('div', { class: 'pad dim' }, (tl.data.message || 'NOT AVAILABLE').toUpperCase()));
+    const save = async (id, tsl) => {
+      const r = await lx.act(`/api/setup/tsl/${id}`, { tsl });
+      if (r && r.ok !== false && !r.refused) { lx.toast((r.message || 'SAVED').toUpperCase()); delete tl.form[id]; await tload(); }
+    };
+    const row = S => {
+      const cur = tl.data.spaces?.[S.id] || null;
+      const F = tl.form[S.id] ||= { protocol: cur?.protocol || 'off', host: cur?.host || '', port: cur?.port || 4003, version: cur?.version || '3.1', index: cur?.index ?? 0, screen: cur?.screen ?? 0, label: cur?.label ?? '' };
+      const inp = (key, attrs = {}) => h('input', { value: F[key] ?? '', oninput: e => { F[key] = attrs.type === 'number' ? Number(e.target.value) : e.target.value; }, ...attrs });
+      const seg = (key, opts) => h('div', { class: 'seg' }, opts.map(([v, t]) => h('button', { class: String(F[key]) === v ? 'sel' : '', onclick: () => { F[key] = v; if (key === 'version') F.port = v === '5' ? 8900 : 4003; tl.ver++; lx.render(); } }, t)));
+      const st = Object.values(tl.data.status || {}).find(x => x.space === S.id);
+      return h('tr', {},
+        h('td', {}, S.name, h('div', { class: 'mut', style: { fontSize: '11px' } }, cur ? (cur.from === 'setup' ? 'SET HERE' : 'STATION FILE') : 'NOT SET')),
+        h('td', {}, seg('protocol', [['off', 'OFF'], ['udp', 'UDP'], ['tcp', 'TCP']])),
+        h('td', {}, seg('version', [['3.1', '3.1'], ['5', '5.0']])),
+        h('td', {}, inp('host', { placeholder: '10.0.0.50', style: { width: '130px' } })),
+        h('td', {}, inp('port', { type: 'number', min: 1, max: 65535, style: { width: '76px' } })),
+        h('td', {}, inp('index', { type: 'number', min: 0, max: F.version === '5' ? 65534 : 126, style: { width: '64px' } })),
+        h('td', {}, F.version === '5' ? inp('screen', { type: 'number', min: 0, style: { width: '54px' } }) : h('span', { class: 'mut' }, '—')),
+        h('td', {}, inp('label', { placeholder: S.name.toUpperCase(), style: { width: '110px' } })),
+        h('td', { class: 'act' }, h('button', { class: 'on', onclick: () => save(S.id, { ...F, label: F.label === '' ? null : F.label }) }, 'SAVE'),
+          cur?.from === 'setup' ? h('button', { onclick: () => save(S.id, null) }, 'STATION FILE') : null),
+        h('td', { class: st ? (st.ok ? 'live' : 'warn') : 'mut', style: { fontSize: '11px' } }, st ? (st.ok ? `"${st.text}"` : st.error) : ''));
+    };
+    root.replaceChildren(h('div', { class: 'pad' },
+      h('div', { class: 'panel' }, h('div', { class: 'hd' }, 'TSL UMD TO THE MULTIVIEWER', h('span', { class: 'r' }, tl.data.sending ? 'THIS COPY IS SENDING' : 'THE LEADING COPY SENDS')),
+        h('div', { class: 'scroll' }, h('table', { class: 't' },
+          h('thead', {}, h('tr', {}, ['SPACE', 'PROTOCOL', 'TSL', 'HOST', 'PORT', 'INDEX', 'SCREEN', 'TEXT', '', 'LAST SENT'].map(x => h('th', {}, x)))),
+          h('tbody', {}, spaces().map(row)))),
+        h('div', { class: 'note', style: { marginTop: '8px' } }, 'Text is the label and the live look (STUDIO: NIGHT + ATG, WORK LIGHT, FX 49ERS). TSL 3.1: tally 1 on air, 2 live, 3 work light; 16 characters. TSL 5.0: left tally red on air, right tally green live or amber work light; UTF-16 text. Sent on every change and refreshed every 2 seconds.'),
+        h('div', { class: 'note' }, 'Stream Deck keys light from the live look the same way: Companion polls /api/companion/vars (see the Companion map).'),
+        h('div', { class: 'row', style: { marginTop: '8px' } }, h('button', { onclick: () => tload() }, 'REFRESH'), backend.demo ? null : h('a', { href: '/status', target: '_blank', class: 'mut' }, 'OPEN STATUS PAGE')))));
+  });
 })();

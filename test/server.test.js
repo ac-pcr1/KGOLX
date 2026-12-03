@@ -338,3 +338,36 @@ test('Patch, groups and palettes: edits reach the output, the saved rig and the 
   assert.equal((await get('/api/setup/main/rig')).edited, false);
   ws.close();
 });
+
+test('control room state out: TSL tally to the multiviewer, Companion keys lit by the live look, status and trigger log', async () => {
+  // a fake multiviewer listening for TSL 3.1 over UDP
+  const mv = dgram.createSocket('udp4'); const got = [];
+  await new Promise(r => mv.bind(0, '127.0.0.1', r)); mv.on('message', m => got.push(m));
+  assert.equal(await status('/api/setup/tsl/interview', 'POST'), 403);
+  const t = await post('/api/setup/tsl/interview', { tsl: { protocol: 'udp', host: '127.0.0.1', port: mv.address().port, version: '3.1', index: 6, label: 'INT' } });
+  assert.equal(t.ok, true);
+  await get('/api/fire?space=interview&look=standard', null);
+  await sleep(400);
+  const last = got.at(-1);
+  assert.ok(last, 'a TSL packet arrived');
+  assert.equal(last[0], 0x86);
+  assert.match(last.subarray(2).toString('latin1'), /^INT: /);
+  assert.equal(last[1] & 2, 2, 'live tally');
+  await post('/api/setup/tsl/interview', { tsl: null }); mv.close();
+  // Companion: lit from what is live, whoever fired it
+  const vars = await get('/api/companion/vars', null);
+  assert.equal(vars.interview__standard, 1);
+  assert.equal(vars.interview_look, 'standard');
+  assert.equal(await fetch(`${base}/api/companion/tally?space=interview&look=standard`).then(r => r.text()), '1');
+  await get('/api/fire?space=interview&look=off', null);
+  assert.equal(await fetch(`${base}/api/companion/tally?space=interview&look=standard`).then(r => r.text()), '0');
+  // status: no PIN, every universe with its priority and who sends it, the trigger log
+  const st = await get('/api/status', null);
+  assert.equal(st.ok, true); assert.equal(st.role, 'leader');
+  const iu = st.spaces.find(x => x.id === 'interview').universes[0];
+  const u6 = st.universes.find(u => u.universe === iu);
+  assert.ok(u6.sending.priority >= 1); assert.equal(u6.setting.priority, u6.sending.priority);
+  assert.ok(st.triggers.some(x => x.source === 'companion' && x.did.some(d => /Interview/.test(d.text))));
+  const html = await fetch(`${base}/status`).then(r => r.text());
+  assert.match(html, /<title>/);
+});

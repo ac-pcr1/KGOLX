@@ -11,6 +11,7 @@ import { SacnSender, SacnReceiver } from './sacn.js';
 import { WsHub } from './ws.js';
 import { startRossTalk, startClosureUdp } from './inputs.js';
 import { execCommand, encodeB64 } from './commands.js';
+import { TslOut, umdFor } from './tsl.js';
 import { loadProfileLibrary } from './profiles.js';
 import { PeerNode } from './peer.js';
 import { simulationStart, defaultHitSpace } from './station.js';
@@ -242,8 +243,29 @@ function levelsMsg(full, withUniverses) {
   return msg;
 }
 
+// ---------- TSL UMD tally out ----------
+// The leading copy sends each space's live look to the multiviewer (see src/tsl.js); the follower stays quiet so
+// the multiviewer hears one source, and starts sending the moment it takes over.
+const tslOut = args['no-tsl'] ? null : new TslOut();
+let lastTsl = 0, lastTslForce = 0;
+function tslTargets() {
+  const st = engine.state();
+  return st.spaces.flatMap(S => {
+    const c = engine.tslConfig(S.id);
+    if (!c || c.protocol === 'off' || !c.host) return [];
+    return [{ space: S.id, ...c, umd: umdFor(S, c) }];
+  });
+}
+
 // ---------- main loop ----------
 setInterval(() => {
+  if (tslOut && Date.now() - lastTsl >= 100) {
+    lastTsl = Date.now();
+    if (engine.outputRole === 'leader') {
+      const force = lastTsl - lastTslForce > 2000; if (force) lastTslForce = lastTsl;
+      try { tslOut.send(tslTargets(), { force }); } catch (e) { health.tsl = { error: e.message }; }
+    }
+  }
   const changed = engine.tick();
   const now = Date.now();
   if (sender) {
@@ -293,6 +315,36 @@ const prog = (method, pattern, fn) => route(method, pattern, fn, { programmer: t
 route('GET', '/api/state', () => ({ ...engine.state(), node: nodeName, peer: peer.status() }));
 route('GET', '/api/levels', (q) => levelsMsg(true, q.get('universes') === '1'));
 route('GET', '/api/health', () => fullHealth());
+// Read-only status for anyone in the control room (no PIN): what each universe sends and who else is on it, which
+// copy leads, the inputs, the tally out and the trigger-to-look log.
+route('GET', '/api/triggers', (q) => engine.triggers(+(q.get('n') || 100), { source: q.get('source') || null }));
+route('GET', '/api/status', async (q) => {
+  const st = engine.state(), out = engine.outputs(), seen = receiver ? receiver.seen() : [], ps = peer.status();
+  const pri = engine.universePriorities();
+  const universes = Object.keys(pri).map(Number).sort((a, b) => a - b).map(u => {
+    const mine = out[u] ? { source: sender?.sourceName || `LX-${nodeName}`, priority: out[u].priority, me: true } : null;
+    const others = seen.filter(x => x.universes.includes(u)).map(x => ({ source: x.sourceName, priority: x.priority }));
+    const all = [mine, ...others].filter(Boolean);
+    const top = all.length ? Math.max(...all.map(x => x.priority)) : null;
+    const winners = all.filter(x => x.priority === top);
+    return { universe: u, spaces: [...engine.spaces.values()].filter(S => S.universes.includes(u)).map(S => S.cfg.name), setting: pri[u], sending: mine, others,
+      winner: winners.length > 1 ? `${winners.map(x => x.source).join(' + ')} (equal priority, receivers merge or pick one)` : winners[0]?.source || null,
+      warning: others.some(x => mine && x.priority > mine.priority) ? `${others.filter(x => x.priority > mine.priority).map(x => x.source).join(', ')} outranks this controller` : null };
+  });
+  let trig = engine.triggers(+(q.get('n') || 50)), trigFrom = nodeName;
+  if (engine.outputRole !== 'leader' && peerUrl && ps.peer?.ok) {
+    try { const r = await fetch(`${peerUrl}/api/triggers?n=${+(q.get('n') || 50)}`, { headers: authHeaders, signal: AbortSignal.timeout(400) }); if (r.ok) { trig = await r.json(); trigFrom = ps.peer.node || 'peer'; } } catch {}
+  }
+  return {
+    ok: true, product: st.product, station: engine.station, node: nodeName, role: engine.outputRole, peer: ps, time: new Date().toISOString(),
+    spaces: st.spaces.map(S => ({ id: S.id, name: S.name, live: S.panic ? 'Work light' : S.chase ? `FX ${S.chase.label}` : S.look && S.look !== 'off' ? S.lookLabel || S.look : 'Off',
+      onAir: S.onAir, panic: S.panic, preview: !!S.preview, universes: engine.space(S.id).universes, tsl: engine.tslConfig(S.id) })),
+    universes,
+    inputs: { rosstalk: health.rosstalk || null, closures: health.closures || null },
+    tsl: tslOut ? { sending: engine.outputRole === 'leader', destinations: tslOut.status } : { disabled: true },
+    triggers: trig, triggersFrom: trigFrom,
+  };
+});
 route('GET', '/api/log', (q) => recent.slice(-Math.min(500, +(q.get('n') || 200))));
 prog('GET', '/api/config', () => ({ ...hello(), triggers: config.triggers || {}, controllerCfg: { ...ctl, redundancy: undefined }, spaces: config.spaces.map(s => ({ id: s.id, name: s.name, priority: s.priority ?? 150, idleShutoffMin: s.idleShutoffMin || 0, universes: [...engine.space(s.id).universes], looks: Object.keys(s.looks || {}).length })) }));
 route('GET', '/api/looks/:space/:look', (q, p) => engine.lookDef(p.space, p.look) || { error: 'not found' });
@@ -333,6 +385,9 @@ route('POST', '/api/setup/pin', async (q, p, b, req) => {
 });
 prog('GET', '/api/setup/:id/rig', (q, p) => engine.rigState(p.id));
 // sACN priority per universe (programmer only): {"priority": 11-190}, or null for the station file's.
+// TSL UMD destination per space (programmer only): {"tsl": {protocol, host, port, version, index, screen, label}}, or null.
+prog('GET', '/api/setup/tsl', () => ({ ok: true, spaces: engine.tslConfigs(), status: tslOut?.status || {}, sending: engine.outputRole === 'leader' }));
+prog('POST', '/api/setup/tsl/:space', (q, p, b) => submit({ op: 'tsl', space: p.space, tsl: b.tsl ?? null, source: 'panel', by: 'Programmer' }));
 prog('GET', '/api/setup/universes', () => ({ ok: true, priorities: engine.universePriorities() }));
 prog('POST', '/api/setup/universe/:u/priority', (q, p, b) => submit({ op: 'universePriority', universe: Number(p.u), priority: b.priority ?? null, source: 'panel', by: 'Programmer' }));
 // What an edit would affect, without making it: the confirm dialogs ask this first.
@@ -395,6 +450,17 @@ route('GET', '/api/release', (q) => submit({ op: 'release', space: q.get('space'
 route('GET', '/api/trim', (q) => submit({ op: 'trimStep', space: q.get('space'), group: q.get('group'), step: +(q.get('step') || 0), by: qby(q) }));
 route('GET', '/api/chase', (q) => submit({ op: 'chase', space: q.get('space') || hitSpace, chase: q.get('chase'), override: q.get('override') === '1', ...(q.has('loop') ? { loop: q.get('loop') === '1' } : {}), source: 'companion', by: qby(q) }));
 route('GET', '/api/chase/stop', (q) => submit({ op: 'stopChase', space: q.get('space') || hitSpace, override: q.get('override') === '1', source: 'companion', by: qby(q) }));
+// Companion feedback (no PIN): GET /api/companion/vars is every space's live look, on air, work light and hit as flat
+// JSON for Generic HTTP's JSON variables; /api/companion/tally?space=main&look=night answers 1 while it is live (look,
+// or fx=, or what=onair|panic), so a key stays lit for a look fired from the switcher or the panel too.
+route('GET', '/api/companion/vars', () => globalThis.LXDeckMap.companionVars(engine.state()));
+route('GET', '/api/companion/tally', (q) => {
+  const sp = q.get('space') || globalThis.LXDeckMap.studioOf(engine.state()).id;
+  const kind = q.get('fx') ? 'fx' : ['onair', 'panic'].includes(q.get('what')) ? q.get('what') : 'look';
+  const r = globalThis.LXDeckMap.tally(engine.state(), sp, q.get('fx') || q.get('look'), kind);
+  if (r == null) throw new Error('Unknown space');
+  return { __text: String(r) };
+});
 route('GET', '/api/companion/:id', (q, p) => {
   const s = engine.state().spaces.find(x => x.id === p.id);
   if (!s) throw new Error('Unknown space');
@@ -462,6 +528,7 @@ const server = http.createServer(async (req, res) => {
     // static files
     let p = url.pathname === '/' ? '/index.html' : url.pathname;
     if (p === '/monitor') p = '/monitor.html';
+    if (p === '/status') p = '/status.html'; // read-only status for anyone in the control room
     if (p === '/setup/') { res.writeHead(302, { location: '/setup' }); return res.end(); }
     if (p === '/setup') p = '/index.html'; // the programmer's entry: same panel, opens on the unlock page
     const file = path.join(ROOT, 'public', path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
@@ -481,6 +548,7 @@ server.listen(httpPort, bindHost, () => {
   console.log(`${ctl.name || 'Lighting controller'} ${VERSION}, station ${engine.station.name} (${path.relative(ROOT, configPath)}), copy ${nodeName}${peerUrl ? `, peer ${peerUrl}` : ', no peer'}`);
   console.log(`  Director panel   http://localhost:${httpPort}/`);
   console.log(`  Output monitor   http://localhost:${httpPort}/monitor`);
+  console.log(`  Status           http://localhost:${httpPort}/status`);
   console.log(`  Live feed        ws://localhost:${httpPort}/ws`);
   console.log(`  RossTalk TCP ${ctl.rosstalkPort || 7788}, closures UDP ${ctl.closureUdpPort || 7789}, sACN universes ${allUniverses.join(', ')}${sender ? '' : ' (sACN off)'}`);
   engine.log('system', { message: `Started ${engine.station.id.toUpperCase()} copy ${nodeName} (${peer.role})${peerUrl ? `, peer ${peerUrl}` : ''}${sim ? ', simulation' : ''}` });
