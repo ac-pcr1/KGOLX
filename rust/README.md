@@ -31,9 +31,10 @@ studio-lx --node=B --peer=http://10.0.0.11:8080   # copy B of a pair
 
 The options are the Node build's: `--station`, `--config`, `--data`, `--port`, `--rosstalk`, `--closures`,
 `--node`, `--peer`, `--token` (or `LX_TOKEN`), `--host`, `--unicast`, `--iface`, `--sim`, `--no-sacn`,
-`--no-rosstalk`, `--no-closures`. One extra: `--root` (or `LX_ROOT`) for the project folder.
+`--no-rosstalk`, `--no-closures`, `--no-tsl`, `--programmer-pin`, `--clear-programmer-pin`, `--programmer-timeout`.
+One extra: `--root` (or `LX_ROOT`) for the project folder.
 
-Each station keeps its own data in `data/<station>/` (looks.json, events.log, state.json), the same files the
+Each station keeps its own data in `stations/<id>/data/` (looks.json, rig.json, events.log, state.json), the same files the
 Node build uses, so you can switch builds without losing saved looks.
 
 On SIGINT or SIGTERM (Ctrl+C, `systemctl stop`) it logs the stop and sends sACN stream-terminated packets so
@@ -42,8 +43,15 @@ the other copy's output takes over at once.
 ## What is the same, and what differs
 
 Same: every route under `/api/` (including the Companion GETs and `/api/peer/*`), the `/ws` feed messages
-(`hello`, `state`, `levels`, `event`, `pong`), on-air lockout, panic and release, hits, CCT, sensor, idle
-shutoff, saved looks with versions and rollback, capture from sACN, station profiles and panel tabs.
+(`hello`, `state`, `levels`, `event`, `pong`, `patch`, `rig`), on-air lockout, panic and release, hits, CCT, sensor,
+idle shutoff, saved looks with versions and rollback, capture from sACN, station profiles and panel tabs. Setup too:
+the programmer PIN, the patch grid, groups, palettes, per-universe sACN priority, look playback priority with HTP/LTP,
+and tally destinations. And the control room: TSL UMD out, Companion vars and tally, the status page and the
+trigger-to-look log.
+
+`node tools/parity.js --station=<id>` (from the project folder, after `cargo build`) starts one copy of each build,
+sends both the same show, priority, tally and patch requests, and compares every answer and the state, levels on the
+wire, patch, groups, palettes, Companion keys and trigger log they end in. `tests/server.rs` runs it for each station.
 
 Differs: the binary prints "(Rust)" after the version on start-up. Everything a client can see is the same.
 
@@ -57,13 +65,20 @@ cargo test
 - `tests/engine.rs`: the engine tests from `test/engine.test.js`
 - `tests/peer.rs`: the two-copy failover tests from `test/peer.test.js`, on a fake clock
 - `tests/station.rs`: the station-profile tests from `test/station.test.js`
+- `tests/rig.rs`: the patch, group and palette edits from `test/rig.test.js`
+- `tests/tsl.rs`: TSL 3.1 and 5.0 packets, tally destinations and the trigger log, from `test/tsl.test.js`
+- `tests/layers.rs`: the layered Studio, preview and delete-look tests
 - `tests/server.rs`: the real binary over the network: the KFSN server test, two Rust copies failing over
-  mid-hit, a copy for another station refused as the peer, and a Rust copy paired with a Node copy (skipped
-  when `node` is not installed)
+  mid-hit, a copy for another station refused as the peer, the programmer PIN and Setup, the control room
+  (TSL, Companion, status, trigger log), a Rust copy paired with a Node copy, and the parity check against the
+  Node build (the last two skipped when `node` is not installed)
 
 ## Source
 
-- `src/engine.rs`: looks, fades, hits, on-air lockout, panic, CCT, sensor, shutoff, saved looks
+- `src/engine.rs`: looks, fades, hits, on-air lockout, panic, CCT, sensor, shutoff, saved looks, priorities,
+  the trigger log and tally settings
+- `src/rig.rs`, `src/rigedit.rs`: the patch, groups and palettes, and Setup's edits to them
+- `src/tsl.rs`: TSL UMD tally out; `src/access.rs`: the programmer PIN
 - `src/station.rs`: station file checks, panel tabs, simulation start
 - `src/triggers.rs`, `src/commands.rs`: RossTalk and closure mapping, the one command shape
 - `src/peer.rs`: the two-copy protocol, with network calls outside the lock

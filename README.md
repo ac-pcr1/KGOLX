@@ -273,6 +273,8 @@ The controller sends its state back out, so the control room sees what is live w
   the last 50 (from the leading copy); `GET /api/triggers?n=100&source=closure`; each also goes to `data/events.log`
   as a `trigger` line.
 
+All of this runs the same on the Rust build.
+
 There is deliberately no Live/Blind mode: the controller plays recorded looks for broadcast. EDIT is blind until PREVIEW, which
 puts the edit on output (off air only) before UPDATE or FIRE.
 
@@ -519,9 +521,9 @@ in the control rooms see STUDIO, B STUDIOS and LOG, nothing else.
 - **Where edits live:** on the controller in the station's `data/rig.json`, copied to the peer, and sent to the KGO 3D
   link (`patch` messages go again after each edit). RESET TO STATION FILE drops a space's edits. Edits follow the
   on-air lockout. Re-importing the Eos show changes the station file, not `rig.json`.
-- **Rust build:** plays palettes in looks, reads `rig.json` and the peer's edits, and has the same PIN, sessions and
-  gate (the PIN record is the same, so the two builds share it). Editing the
-  patch, groups and palettes runs on the Node build only for now.
+- **Rust build:** the same Setup: patch grid, groups, palettes, universe priority, look playback priority, tally
+  destinations and RESET, with the same checks, messages and on-air lockout, and the same `rig.json` (the PIN record
+  too, so the two builds share it). `node tools/parity.js` runs both builds side by side and compares them.
 
 API (all need an unlocked session except whoami, unlock, lock and setting the first PIN): `GET /api/setup/whoami`,
 `POST /api/setup/unlock {"pin"}` (answers a session), `POST /api/setup/lock`, `POST /api/setup/pin {"pin", "current"}`,
@@ -559,7 +561,6 @@ it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
 - A real light sensor: the rooftop takes readings at `POST /api/spaces/rooftop/sensor {"lux": n}`; a sensor box
   (for example an IoCore2 0-10 V input) would post there.
 - Per-person logins: by design there are none; the show runs without sign-in, and Setup has one shared PIN.
-- Patch editing in the Rust build (it plays edits made on the Node build).
 - Failover tested on real nodes and switches (it is tested here between two processes on one machine), and each
   node's behaviour when both copies stop.
 

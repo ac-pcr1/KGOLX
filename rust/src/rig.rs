@@ -1,7 +1,7 @@
 //! The rig as looks see it: fixtures, fixture profiles and palettes, so a look's palette references
 //! ({group or "fx:101-110": {ip, cp, pr, fp, bp: number}}) play the same as in the Node build (src/rig.js).
-//! Patch editing (the Setup screens) is in the Node build only; this build reads the station file's rig,
-//! or the edited one in rig.json beside the saved looks.
+//! The rig comes from the station file, or from the edited copy in rig.json beside the saved looks
+//! (Setup edits: src/rigedit.rs).
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 

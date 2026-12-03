@@ -4,6 +4,8 @@ pub mod util;
 pub mod config;
 pub mod engine;
 pub mod rig;
+pub mod rigedit;
+pub mod tsl;
 pub mod access;
 pub mod station;
 pub mod stations;

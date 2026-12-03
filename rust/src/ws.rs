@@ -27,7 +27,7 @@ pub fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 #[derive(Clone, Debug)]
-pub struct Opts { pub universes: bool, pub events: bool }
+pub struct Opts { pub universes: bool, pub events: bool, pub patch: bool }
 
 pub struct Client { pub id: u64, stream: TcpStream, pub opts: Opts, pub name: Option<String>, pub addr: String, pub since: f64 }
 
@@ -44,7 +44,7 @@ impl Hub {
         // a slow client gets dropped rather than holding up the feed for everyone
         w.set_write_timeout(Some(Duration::from_millis(1500))).ok();
         let id = { let mut n = self.next.lock().unwrap_or_else(|e| e.into_inner()); *n += 1; *n };
-        self.lock().push(Client { id, stream: w, opts: Opts { universes: false, events: true }, name: None, addr, since: crate::util::now_ms() });
+        self.lock().push(Client { id, stream: w, opts: Opts { universes: false, events: true, patch: false }, name: None, addr, since: crate::util::now_ms() });
         Ok(id)
     }
     pub fn remove(&self, id: u64) {

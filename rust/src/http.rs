@@ -132,6 +132,13 @@ pub fn write_response(w: &mut TcpStream, code: u16, content_type: &str, body: &[
 
 /// POST JSON to the other copy. Answers 2xx and 409 (a refusal, still a JSON answer) count as answers.
 pub fn post_json(base: &str, path: &str, body: &Value, timeout_ms: u64, token: Option<&str>) -> Result<Value, String> {
+    request_json("POST", base, path, Some(body), timeout_ms, token)
+}
+/// GET JSON from the other copy (the status page reads the leader's trigger log this way).
+pub fn get_json(base: &str, path: &str, timeout_ms: u64, token: Option<&str>) -> Result<Value, String> {
+    request_json("GET", base, path, None, timeout_ms, token)
+}
+fn request_json(method: &str, base: &str, path: &str, body: Option<&Value>, timeout_ms: u64, token: Option<&str>) -> Result<Value, String> {
     let rest = base.strip_prefix("http://").ok_or_else(|| format!("Only http:// peers are supported: {}", base))?;
     let (hostport, prefix) = match rest.find('/') { Some(i) => (&rest[..i], &rest[i..]), None => (rest, "") };
     let hostport = if hostport.contains(':') { hostport.to_string() } else { format!("{}:80", hostport) };
@@ -141,10 +148,11 @@ pub fn post_json(base: &str, path: &str, body: &Value, timeout_ms: u64, token: O
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     s.set_nodelay(true).ok();
-    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let payload = match body { Some(b) => serde_json::to_vec(b).map_err(|e| e.to_string())?, None => vec![] };
     let auth = token.map(|t| format!("authorization: Bearer {}\r\n", t)).unwrap_or_default();
-    let head = format!("POST {}{} HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n",
-        prefix, path, hostport, payload.len(), auth);
+    let ctype = if body.is_some() { "content-type: application/json\r\n" } else { "" };
+    let head = format!("{} {}{} HTTP/1.1\r\nhost: {}\r\n{}content-length: {}\r\n{}connection: close\r\n\r\n",
+        method, prefix, path, hostport, ctype, payload.len(), auth);
     s.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
     s.write_all(&payload).map_err(|e| e.to_string())?;
     let mut r = BufReader::new(s);

@@ -11,8 +11,43 @@ fn st<'a>(c: &'a Value, k: &str) -> &'a str { c.get(k).and_then(|v| v.as_str()).
 fn opt_num(c: &Value, k: &str) -> Option<f64> { c.get(k).filter(|v| !v.is_null()).map(to_num) }
 fn opt_bool(c: &Value, k: &str) -> Option<bool> { c.get(k).filter(|v| !v.is_null()).map(truthy) }
 
+/// Commands that come from a trigger (a switcher, a closure, Companion, a panel button) go in the trigger-to-look log
+/// with the input that sent them and what they did.
+const TRIGGER_OPS: [&str; 10] = ["fire", "onair", "panic", "release", "chase", "stopChase", "rundownGo", "rundownCue", "rosstalk", "closure"];
+
+/// {source, input, by} for the trigger log (describeInput in src/commands.js).
+pub fn describe_input(cmd: &Value) -> Value {
+    use crate::rigedit::js_str;
+    let src = cmd.get("source").filter(|v| truthy(v)).map(|v| js_str(Some(v))).unwrap_or_else(|| "api".into());
+    let op = st(cmd, "op");
+    let input = match op {
+        "rosstalk" => format!("RossTalk \"{}\"", js_str(cmd.get("text").filter(|v| truthy(v))).chars().take(80).collect::<String>()),
+        "closure" => format!("Closure {} {}", js_str(cmd.get("n")), if st(cmd, "state") == "open" { "open" } else { "close" }),
+        _ => {
+            let who = match src.as_str() { "companion" => "Companion", "panel" => "Panel", "rundown" => "Rundown", "api" => "API", "system" => "System", o => o };
+            let what = if let Some(l) = cmd.get("look").filter(|v| truthy(v)) { format!(" {}", js_str(Some(l))) }
+                else if let Some(c) = cmd.get("chase").filter(|v| truthy(v)) { format!(" {}", js_str(Some(c))) }
+                else if op == "onair" { if cmd.get("on").map(truthy).unwrap_or(false) { " on".into() } else { " off".into() } }
+                else { String::new() };
+            let sp = cmd.get("space").filter(|v| truthy(v)).map(|v| format!(" ({})", js_str(Some(v)))).unwrap_or_default();
+            format!("{} {}{}{}", who, op, what, sp)
+        }
+    };
+    let by = cmd.get("by").filter(|v| truthy(v)).map(|v| js_str(Some(v))).unwrap_or_else(|| src.clone());
+    json!({"source": if op == "rosstalk" || op == "closure" { op.to_string() } else { src }, "input": input, "by": by.chars().take(60).collect::<String>()})
+}
+
 /// cmd = {op, ...args, source, by, override, broadcast?}
 pub fn exec(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
+    if !TRIGGER_OPS.contains(&st(cmd, "op")) { return run(engine, triggers, cmd); }
+    let prev = engine.begin_trigger();
+    let r = run(engine, triggers, cmd);
+    let (ok, err) = match &r { Ok(v) => (Some(v), None), Err(e) => (None, Some(e.as_str())) };
+    engine.end_trigger(prev, describe_input(cmd), ok, err);
+    r
+}
+
+fn run(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
     let source = cmd.get("source").and_then(|v| v.as_str()).unwrap_or("api");
     let by = cmd.get("by").and_then(|v| v.as_str()).unwrap_or(source);
     let o = Opts::by(source, by).with_override(cmd.get("override").map(truthy).unwrap_or(false));
@@ -69,6 +104,8 @@ pub fn exec(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
         "stopChase" => engine.stop_chase(space, &o, "stopped"),
         "universePriority" => engine.set_universe_priority(cmd["universe"].as_i64().unwrap_or(0), cmd.get("priority").and_then(|v| v.as_i64()), &o.by),
         "lookPlayback" => engine.set_look_playback(space, st(cmd, "look"), cmd.get("priority"), cmd.get("intensity"), &o.by),
+        "rig" => engine.edit_rig(space, st(cmd, "action"), cmd.get("args").unwrap_or(&Value::Null), &o.by, o.override_),
+        "tsl" => engine.set_tsl(space, cmd.get("tsl").filter(|v| !v.is_null()), &o.by),
         "programmerPin" => engine.set_programmer_pin(cmd.get("access").filter(|v| !v.is_null()), &o.by),
         "rosstalk" => handle_rosstalk(engine, triggers, st(cmd, "text"), &o.by).unwrap_or_else(|| Ok(json!({"ok": false, "message": "Empty RossTalk line"}))),
         "closure" => {

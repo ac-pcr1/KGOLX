@@ -6,7 +6,7 @@ use crate::http::{post_json, read_request, write_response, Request};
 use crate::peer::{Peer, Settings, Submit};
 use crate::sacn::{SacnReceiver, SacnSender};
 use crate::station::{default_hit_space, simulation_start};
-use crate::util::{b64_encode, now_ms, num, truthy};
+use crate::util::{b64_encode, iso, now_ms, num, truthy};
 use crate::ws::{self, Hub};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -58,6 +58,9 @@ pub struct Server {
     prog_timeout_ms: f64,
     bad_pins: Mutex<HashMap<String, Vec<f64>>>,
     dials: Mutex<HashMap<String, usize>>,
+    /// TSL UMD tally to the multiviewer (None with --no-tsl). Only the leading copy sends.
+    tsl: Mutex<Option<crate::tsl::TslOut>>,
+    tsl_on: bool,
 }
 
 type Out = Result<Reply, String>;
@@ -128,7 +131,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| data_dir_for(&root, &station_id));
     if let Err(e) = fs::create_dir_all(&data_dir) { eprintln!("Cannot make data folder {}: {}", data_dir.display(), e); return 2; }
     let looks_file = data_dir.join("looks.json");
-    let rig_file = data_dir.join("rig.json"); // patch and palette edits from the Node build's Setup screens
+    let rig_file = data_dir.join("rig.json"); // patch, group and palette edits from the Setup screens
     let log_path = data_dir.join("events.log");
     let state_file = data_dir.join("state.json");
     let http_port: u16 = arg("port").and_then(|p| p.parse().ok()).or(ctl.http_port).unwrap_or(8080);
@@ -156,6 +159,11 @@ pub fn run(argv: Vec<String>) -> i32 {
     };
     for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
     if logo_file.is_some() { engine.product["logo"] = json!("/brand/logo"); }
+    // Fixture profiles offered on the Patch screen: the shared library and any the station keeps for itself.
+    engine.library = crate::rigedit::load_library(&root.join("config/fixtures"), "config/fixtures");
+    let own = station_home.join("fixtures");
+    let own_label = own.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| own.to_string_lossy().to_string());
+    for (k, v) in crate::rigedit::load_library(&own, &own_label) { engine.library.insert(k, v); }
     if let Some(r) = fs::read_to_string(&rig_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) { engine.load_rig(&r); }
     if flag("clear-programmer-pin") && engine.programmer_access().is_some() { let _ = engine.set_programmer_pin(None, "startup"); }
     else if let Some(p) = &seed_pin { if engine.programmer_access().is_none() { let _ = engine.set_programmer_pin(Some(&crate::access::pin_record(p)), "startup"); } }
@@ -183,6 +191,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         hub: Hub::new(), root: root.clone(), raw: raw.clone(), logo_file: logo_file.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
         hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, sessions: Mutex::new(HashMap::new()), prog_timeout_ms, bad_pins: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
+        tsl: Mutex::new(if flag("no-tsl") { None } else { Some(crate::tsl::TslOut::new()) }), tsl_on: !flag("no-tsl"),
     });
 
     // ---------- inputs ----------
@@ -389,15 +398,81 @@ impl Server {
     fn space_patch(&self, c: &Core, id: &str) -> Option<Value> {
         let sp = c.e.spaces.get(id)?;
         let raw = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
-        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
+        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": if d.u == 0 { Value::Null } else { json!(d.u) }, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
         let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()), "layer": d.and_then(|d| d.layer.clone())}) }).collect()).unwrap_or_default();
         Some(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({})),
             "palettes": raw.get("palettes").cloned().unwrap_or(json!({})), "workLights": sp.cfg.work_lights.as_ref().map(|w| w.group.clone()), "looks": looks}))
     }
+    /// Every space's patch, for visualizers that subscribed with patch: true.
+    fn patch_msg(&self, c: &Core) -> Value {
+        let ids: Vec<String> = c.e.spaces.keys().cloned().collect();
+        let spaces: Map<String, Value> = ids.iter().filter_map(|id| self.space_patch(c, id).map(|p| (id.clone(), p)))
+            .filter(|(_, p)| p["fixtures"].as_array().map(|a| !a.is_empty()).unwrap_or(false)).collect();
+        json!({"type": "patch", "station": c.e.station.0, "spaces": spaces})
+    }
+    /// Read-only status for anyone in the control room (no PIN): what each universe sends and who else is on it,
+    /// which copy leads, the inputs, the tally out and the trigger-to-look log.
+    fn status(&self, n: i64) -> Value {
+        let seen = self.receiver.as_ref().map(|r| r.seen()).unwrap_or(json!([]));
+        let source = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.source_name.clone());
+        let tsl = if self.tsl_on {
+            let st = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| Value::Object(t.status.clone())).unwrap_or(json!({}));
+            Some(st)
+        } else { None };
+        let (mut out, ps, leader) = {
+            let c = lock(&self.core);
+            let e = &c.e;
+            let st = e.state();
+            let outputs = e.outputs();
+            let pri = e.universe_priorities();
+            let mut us: Vec<u16> = pri.keys().filter_map(|k| k.parse().ok()).collect();
+            us.sort();
+            let me = source.unwrap_or_else(|| format!("{}-{}", e.product["name"].as_str().unwrap_or("LX"), self.node));
+            let universes: Vec<Value> = us.into_iter().map(|u| {
+                let mine = outputs.get(&u).map(|o| json!({"source": me, "priority": o.priority, "me": true}));
+                let others: Vec<Value> = seen.as_array().map(|a| a.iter().filter(|x| x["universes"].as_array().map(|l| l.iter().any(|v| v.as_u64() == Some(u as u64))).unwrap_or(false))
+                    .map(|x| json!({"source": x["sourceName"], "priority": x["priority"]})).collect()).unwrap_or_default();
+                let all: Vec<&Value> = mine.iter().chain(others.iter()).collect();
+                let top = all.iter().filter_map(|x| x["priority"].as_i64()).max();
+                let winners: Vec<String> = all.iter().filter(|x| x["priority"].as_i64() == top).map(|x| x["source"].as_str().unwrap_or("").to_string()).collect();
+                let winner = if winners.len() > 1 { json!(format!("{} (equal priority, receivers merge or pick one)", winners.join(" + "))) } else { winners.first().map(|w| json!(w)).unwrap_or(Value::Null) };
+                let mp = mine.as_ref().and_then(|m| m["priority"].as_i64());
+                let over: Vec<String> = match mp { Some(p) => others.iter().filter(|x| x["priority"].as_i64().unwrap_or(0) > p).map(|x| x["source"].as_str().unwrap_or("").to_string()).collect(), None => vec![] };
+                json!({"universe": u, "spaces": e.spaces.values().filter(|s| s.universes.contains(&u)).map(|s| s.cfg.name.clone()).collect::<Vec<_>>(),
+                    "setting": pri[&u.to_string()], "sending": mine, "others": others, "winner": winner,
+                    "warning": if over.is_empty() { Value::Null } else { json!(format!("{} outranks this controller", over.join(", "))) }})
+            }).collect();
+            let spaces: Vec<Value> = st["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
+                let id = s["id"].as_str().unwrap_or("");
+                let live = if truthy(&s["panic"]) { "Work light".to_string() }
+                    else if s["chase"].is_object() { format!("FX {}", s["chase"]["label"].as_str().unwrap_or("")) }
+                    else if s["look"].as_str().map(|l| !l.is_empty() && l != "off").unwrap_or(false) { s["lookLabel"].as_str().filter(|l| !l.is_empty()).or(s["look"].as_str()).unwrap_or("").to_string() }
+                    else { "Off".into() };
+                json!({"id": id, "name": s["name"], "live": live, "onAir": s["onAir"], "panic": s["panic"], "preview": truthy(&s["preview"]),
+                    "universes": e.spaces.get(id).map(|x| x.universes.clone()).unwrap_or_default(), "tsl": e.tsl_config(id)})
+            }).collect();
+            let ps = c.p.status(e.now());
+            let leader = e.output_role == "leader";
+            (json!({"ok": true, "product": st["product"], "station": st["station"], "node": self.node, "role": e.output_role, "peer": ps, "time": iso(now_ms()),
+                "spaces": spaces, "universes": universes,
+                "inputs": {"rosstalk": c.health.get("rosstalk").cloned().unwrap_or(Value::Null), "closures": c.health.get("closures").cloned().unwrap_or(Value::Null)},
+                "tsl": match &tsl { Some(t) => json!({"sending": leader, "destinations": t}), None => json!({"disabled": true}) },
+                "triggers": e.triggers(n, None), "triggersFrom": self.node}), ps, leader)
+        };
+        // a follower shows the leader's trigger log: the leader is the copy that ran them
+        if !leader && truthy(&ps["peer"]["ok"]) {
+            if let Some(url) = &self.peer_url {
+                if let Ok(t) = crate::http::get_json(url, &format!("/api/triggers?n={}", n), 400, self.token.as_deref()) {
+                    if t.is_array() { out["triggers"] = t; out["triggersFrom"] = ps["peer"]["node"].as_str().filter(|x| !x.is_empty()).map(|x| json!(x)).unwrap_or(json!("peer")); }
+                }
+            }
+        }
+        out
+    }
     fn hello(&self, c: &Core) -> Value {
         let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
             let id = s["id"].as_str().unwrap_or("");
-            let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch}))).collect()).unwrap_or_default();
+            let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": if d.u == 0 { Value::Null } else { json!(d.u) }, "ch": d.ch}))).collect()).unwrap_or_default();
             json!({"id": id, "name": s["name"], "kind": s.get("kind").cloned().unwrap_or(Value::Null), "groups": groups, "cct": s.get("cct").cloned().unwrap_or(Value::Null)})
         }).collect();
         json!({"type": "hello", "protocol": 1, "controller": c.e.product["name"], "product": c.e.product, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
@@ -441,18 +516,33 @@ impl Server {
     // ---------- main loop ----------
     fn main_loop(self: &Arc<Self>) {
         let (mut last_levels, mut last_state, mut last_force, mut last_eval) = (0.0, 0.0, 0.0, 0.0);
+        let (mut last_tsl, mut last_tsl_force) = (0.0, 0.0);
         loop {
             if STOP.load(Ordering::SeqCst) { self.shutdown(); return; }
             let t0 = std::time::Instant::now();
             let now = now_ms();
             let clients = !self.hub.is_empty();
             let any_u = clients && self.hub.any_universes();
-            let (outputs, events, levels, state, looks) = {
+            let (outputs, events, levels, state, looks, rig_msgs, tsl) = {
                 let mut g = lock(&self.core);
                 let c = &mut *g;
+                // TSL: the leading copy sends each space's live look to the multiviewer; the follower stays quiet so
+                // the multiviewer hears one source, and starts sending the moment it takes over.
+                let tsl = if self.tsl_on && now - last_tsl >= 100.0 {
+                    last_tsl = now;
+                    if c.e.output_role == "leader" { Some(tsl_targets(&c.e)) } else { None }
+                } else { None };
                 let changed = c.e.tick();
                 if now - last_eval >= 100.0 { last_eval = now; c.p.evaluate(&mut c.e); }
                 let events: Vec<Value> = c.e.logs.drain(..).collect();
+                // Rig edits: visualizers that asked for the patch get it again; panels are told to reload theirs.
+                let notes: Vec<Value> = c.e.rig_notes.drain(..).collect();
+                let rig_msgs: Vec<(Value, bool)> = if notes.is_empty() || !clients { vec![] } else {
+                    let mut v = vec![(self.patch_msg(c), true)];
+                    for n in notes { v.push((json!({"type": "rig", "space": n, "tag": c.e.looks_tag}), false)); }
+                    v
+                };
+                if !rig_msgs.is_empty() { c.state_dirty = true; }
                 for ev in &events {
                     if let Some(f) = c.log.as_mut() { let _ = writeln!(f, "{}", ev); }
                     c.recent.push_back(ev.clone());
@@ -477,17 +567,23 @@ impl Server {
                     last_state = now; c.state_dirty = false;
                     Some(json!({"type": "state", "state": c.e.state()}))
                 } else { None };
-                (c.e.outputs(), events, levels, state, looks)
+                (c.e.outputs(), events, levels, state, looks, rig_msgs, tsl)
             };
             if let Some(s) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 let force = now - last_force > 1000.0;
                 s.send(&outputs, force);
                 if force { last_force = now; }
             }
+            if let Some(t) = tsl {
+                let force = now - last_tsl_force > 2000.0;
+                if force { last_tsl_force = now; }
+                if let Some(o) = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { o.send(&t, force); }
+            }
             if let Some(l) = looks {
                 let tmp = self.looks_file.with_extension("json.tmp");
                 if fs::write(&tmp, l).is_ok() { let _ = fs::rename(&tmp, &self.looks_file); }
             }
+            for (m, patch_only) in rig_msgs { self.hub.broadcast(&m, |o| !patch_only || o.patch); }
             for ev in events { self.hub.broadcast(&json!({"type": "event", "event": ev}), |o| o.events); }
             if let Some((plain, with_u)) = levels { self.hub.send_split(&plain, with_u.as_ref()); }
             if let Some(st) = state { self.hub.broadcast(&st, |_| true); }
@@ -548,16 +644,10 @@ impl Server {
                         if let Some(v) = msg.get("universes") { o.universes = truthy(v); }
                         if let Some(v) = msg.get("events") { o.events = truthy(v); }
                         // patch: true sends each space's patch once and turns universes on (see public/lx-fixtures.js)
-                        if msg.get("patch").map(truthy).unwrap_or(false) { o.universes = true; }
+                        if msg.get("patch").map(truthy).unwrap_or(false) { o.universes = true; o.patch = true; }
                     });
                     if msg.get("patch").map(truthy).unwrap_or(false) {
-                        let m = {
-                            let c = lock(&me.core);
-                            let ids: Vec<String> = c.e.spaces.keys().cloned().collect();
-                            let spaces: Map<String, Value> = ids.iter().filter_map(|id| me.space_patch(&c, id).map(|p| (id.clone(), p)))
-                                .filter(|(_, p)| p["fixtures"].as_array().map(|a| !a.is_empty()).unwrap_or(false)).collect();
-                            json!({"type": "patch", "station": c.e.station.0, "spaces": spaces})
-                        };
+                        let m = { let c = lock(&me.core); me.patch_msg(&c) };
                         me.hub.send(id, &m);
                     }
                     let wu = me.hub.opts(id).map(|o| o.universes).unwrap_or(false);
@@ -729,34 +819,6 @@ impl Server {
             }
         }
     }
-    /// What the Setup screens read: this build plays the patch and palettes but can't edit them yet.
-    fn setup_rig(&self, c: &Core, id: &str) -> Option<Value> {
-        let sp = c.e.spaces.get(id)?;
-        let src = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
-        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()),
-            "layer": d.and_then(|d| d.layer.clone()), "base": d.and_then(|d| d.base).unwrap_or(false),
-            "priority": d.map(|d| d.playback_priority()).unwrap_or(5), "intensity": if d.map(|d| d.htp()).unwrap_or(false) { "htp" } else { "ltp" }}) }).collect()).unwrap_or_default();
-        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| {
-            let fx: Vec<Value> = sp.group_fx.get(g).map(|l| l.iter().map(|i| json!(sp.rig.fixtures[*i].ch)).collect()).unwrap_or_default();
-            let cfg = sp.cfg.groups.get(g);
-            (g.clone(), json!({"u": d.u, "ch": crate::util::spec_of(&d.ch), "label": cfg.and_then(|x| x.label.clone()), "fixtures": fx, "looks": [], "locked": "Patch editing is in the Node build"}))
-        }).collect();
-        // Other spaces' fixtures, so the patch grid can grey the addresses they use on a shared universe.
-        let others: Vec<Value> = c.e.spaces.iter().filter(|(k, _)| k.as_str() != id).flat_map(|(k, o)| {
-            let r = c.e.rig_state.get(k).cloned().or_else(|| c.e.station_rig.get(k).cloned()).unwrap_or(json!({}));
-            let types = r.get("fixtureTypes").cloned().unwrap_or(json!({}));
-            r.get("fixtures").and_then(|f| f.as_array()).cloned().unwrap_or_default().into_iter().map(move |f| {
-                let n = types.get(f[1].as_str().unwrap_or("")).and_then(|t| t.get("footprint")).and_then(|v| v.as_u64()).unwrap_or(1).max(1);
-                json!({"space": o.cfg.name, "ch": f[0], "u": f[2], "addr": f[3], "n": n, "label": f.get(4).cloned().unwrap_or(json!(""))})
-            }).collect::<Vec<_>>()
-        }).collect();
-        Some(json!({"space": id, "name": sp.cfg.name, "others": others, "edited": c.e.rig_state.contains_key(id), "editedAt": src.get("at"), "editedBy": src.get("by"),
-            "fixtures": src.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": src.get("fixtureTypes").cloned().unwrap_or(json!({})),
-            "groups": groups, "palettes": src.get("palettes").cloned().unwrap_or(json!({})), "paletteKinds": ["ip", "cp", "pr"],
-            "profiles": src.get("fixtureTypes").cloned().unwrap_or(json!({})), "looks": looks, "lookPriorityDefault": 5,
-            "priorities": Value::Object(c.e.universe_priorities()), "readOnly": true}))
-    }
-
     fn route(&self, method: &str, seg: &[&str], req: &Request, b: &Value) -> Option<Out> {
         let by = |d: &str| json!(s60(b.get("by"), d));
         let qby = || json!(s60(req.q("by").map(|s| Value::String(s.into())).as_ref(), "companion"));
@@ -809,12 +871,26 @@ impl Server {
             ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
 
-            // Setup (programmer). This build reads the patch, groups and palettes; editing them is in the Node build.
+            // Setup (programmer): patch, groups, palettes, universe priorities.
             ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": true, "pinSet": lock(&self.core).e.programmer_access().is_some(), "timeoutMin": self.prog_timeout_ms / 60000.0})),
-            ("GET", ["setup", id, "rig"]) => { let c = lock(&self.core); match self.setup_rig(&c, id) { Some(r) => ok(r), None => return Some(Err(format!("Unknown space: {}", id))) } }
+            ("GET", ["setup", id, "rig"]) => return Some(lock(&self.core).e.rig_view(id).map(Reply::Json)),
+            ("GET", ["setup", "tsl"]) => {
+                let st = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| Value::Object(t.status.clone())).unwrap_or(json!({}));
+                let c = lock(&self.core);
+                ok(json!({"ok": true, "spaces": Value::Object(c.e.tsl_configs()), "status": st, "sending": c.e.output_role == "leader"}))
+            }
+            ("POST", ["setup", "tsl", sp]) => return sub(json!({"op": "tsl", "space": sp, "tsl": b.get("tsl").cloned().unwrap_or(Value::Null), "source": "panel", "by": "Programmer"})),
             ("GET", ["setup", "universes"]) => ok(json!({"ok": true, "priorities": Value::Object(lock(&self.core).e.universe_priorities())})),
             ("POST", ["setup", "universe", u, "priority"]) => return sub(json!({"op": "universePriority", "universe": u.parse::<i64>().unwrap_or(0), "priority": b["priority"], "source": "panel", "by": "Programmer"})),
-            ("POST", ["setup", _, ..]) => ok(json!({"ok": false, "message": "Patch, group and palette editing runs on the Node build of the controller. This Rust build plays them but can't edit them yet."})),
+            // What an edit would affect, without making it: the confirm dialogs ask this first.
+            ("POST", ["setup", id, "check", action]) => { let mut a = b.get("args").filter(|v| v.is_object()).cloned().unwrap_or(json!({})); a["check"] = json!(true); return Some(lock(&self.core).e.edit_rig(id, action, &a, "Programmer", false).map(Reply::Json)) }
+            ("POST", ["setup", id, "reset"]) => return sub(json!({"op": "rig", "space": id, "action": "reset", "args": {}, "override": truthy(&b["override"]), "source": "panel", "by": "Programmer"})),
+            ("POST", ["setup", id, action]) => {
+                if !["addFixture", "editFixture", "deleteFixture", "createGroup", "editGroup", "deleteGroup", "assign", "unassign", "savePalette", "deletePalette"].contains(action) { return Some(Err(format!("Unknown setup action {}", action))); }
+                let mut a = b.get("args").filter(|v| v.is_object()).cloned().unwrap_or_else(|| b.clone());
+                if let Some(o) = a.as_object_mut() { o.remove("override"); o.remove("by"); }
+                return sub(json!({"op": "rig", "space": id, "action": action, "args": a, "override": truthy(&b["override"]), "source": "panel", "by": "Programmer"}));
+            }
 
             ("POST", ["spaces", id, "fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", json!(id)), ("look", b["look"].clone()), ("fade", b["fade"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "onair"]) => return sub(cmd(vec![("op", json!("onair")), ("space", json!(id)), ("on", json!(truthy(&b["on"]))), ("source", json!("panel")), ("by", by("panel"))])),
@@ -914,6 +990,23 @@ impl Server {
                     None => "NO RUNDOWN".into(),
                 }))
             }
+            // Companion feedback (no PIN): vars is every space's live look, on air, work light and hit as flat JSON for
+            // Generic HTTP's JSON variables; tally?space=main&look=night answers 1 while it is live (look, or fx=, or
+            // what=onair|panic), so a key stays lit for a look fired from the switcher or the panel too.
+            ("GET", ["companion", "vars"]) => ok(companion_vars(&lock(&self.core).e.state())),
+            ("GET", ["companion", "tally"]) => {
+                let st = lock(&self.core).e.state();
+                let sp = req.q("space").filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| studio_of(&st)["id"].as_str().unwrap_or("").to_string());
+                let fx = req.q("fx").filter(|s| !s.is_empty());
+                let kind = if fx.is_some() { "fx" } else { match req.q("what") { Some("onair") => "onair", Some("panic") => "panic", _ => "look" } };
+                let name = fx.or_else(|| req.q("look")).unwrap_or("");
+                match tally(&st, &sp, name, kind) { Some(n) => Ok(Reply::Text(n.to_string())), None => return Some(Err("Unknown space".into())) }
+            }
+            ("GET", ["triggers"]) => {
+                let n = req.q("n").and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite()).unwrap_or(100.0) as i64;
+                ok(json!(lock(&self.core).e.triggers(n, req.q("source").filter(|s| !s.is_empty()))))
+            }
+            ("GET", ["status"]) => ok(self.status(req.q("n").and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite()).unwrap_or(50.0) as i64)),
             ("GET", ["companion", id]) => {
                 let st = lock(&self.core).e.state();
                 let Some(s) = st["spaces"].as_array().and_then(|a| a.iter().find(|x| x["id"] == *id)).cloned() else { return Some(Err("Unknown space".into())) };
@@ -1002,4 +1095,59 @@ fn dial_step(st: &Value, dial: &str, pos: Option<usize>, step: i64) -> (Option<u
 
 fn dial_text(item: &Option<DialItem>) -> String {
     match item { None => "-".into(), Some(x) => format!("{}{}", x.label, if x.live { " · LIVE" } else { "" }) }
+}
+
+// ---------- TSL and Companion feedback (same as src/server.js and public/v2/deckmap.js) ----------
+fn tsl_targets(e: &Engine) -> Vec<(String, Value, crate::tsl::Umd)> {
+    let st = e.state();
+    st["spaces"].as_array().map(|a| a.iter().filter_map(|s| {
+        let id = s["id"].as_str()?;
+        let c = e.tsl_config(id)?;
+        if c["protocol"] == "off" || c["host"].as_str().map(|h| h.is_empty()).unwrap_or(true) { return None; }
+        let u = crate::tsl::umd_for(s, &c);
+        Some((id.to_string(), c, u))
+    }).collect()).unwrap_or_default()
+}
+fn studio_of(st: &Value) -> Value {
+    let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
+    spaces.iter().find(|s| s["id"] == st["panel"]["studio"]).or_else(|| spaces.first()).cloned().unwrap_or(Value::Null)
+}
+fn is_live(s: &Value, n: &str) -> bool {
+    match s["stack"].as_array().filter(|a| !a.is_empty()) { Some(a) => a.iter().any(|x| x.as_str() == Some(n)), None => s["look"].as_str() == Some(n) }
+}
+fn companion_vars(st: &Value) -> Value {
+    let mut v = Map::new();
+    for s in st["spaces"].as_array().cloned().unwrap_or_default() {
+        let id = s["id"].as_str().unwrap_or("");
+        let look = s["look"].as_str().unwrap_or("");
+        let label_of = |n: &str| s["looks"].as_array().and_then(|a| a.iter().find(|l| l["name"].as_str() == Some(n))).and_then(|l| l["label"].as_str()).filter(|l| !l.is_empty()).unwrap_or(n).to_string();
+        let panic = truthy(&s["panic"]);
+        v.insert(format!("{id}_look"), json!(look));
+        v.insert(format!("{id}_label"), json!(if panic { "WORK LIGHT".to_string() } else if s["chase"].is_object() { format!("FX {}", s["chase"]["label"].as_str().unwrap_or("")) }
+            else if !look.is_empty() && look != "off" { s["lookLabel"].as_str().filter(|l| !l.is_empty()).map(String::from).unwrap_or_else(|| label_of(look)) } else { "OFF".into() }));
+        let live: Vec<String> = match s["stack"].as_array().filter(|a| !a.is_empty()) { Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(), None => if look.is_empty() { vec![] } else { vec![look.to_string()] } };
+        v.insert(format!("{id}_live"), json!(live.join("+")));
+        v.insert(format!("{id}_onair"), json!(if truthy(&s["onAir"]) { 1 } else { 0 }));
+        v.insert(format!("{id}_panic"), json!(if panic { 1 } else { 0 }));
+        v.insert(format!("{id}_fx"), json!(s["chase"]["name"].as_str().unwrap_or("")));
+        v.insert(format!("{id}_fx_sec"), s["chase"].get("remainingSec").filter(|x| !x.is_null()).cloned().unwrap_or(json!("")));
+        for l in s["looks"].as_array().cloned().unwrap_or_default() {
+            let n = l["name"].as_str().unwrap_or("");
+            v.insert(format!("{id}__{n}"), json!(if !panic && is_live(&s, n) && n != "off" { 1 } else { 0 }));
+        }
+        for x in s["hits"].as_array().cloned().unwrap_or_default() {
+            let n = x["name"].as_str().unwrap_or("");
+            v.insert(format!("{id}__fx_{n}"), json!(if s["chase"]["name"].as_str() == Some(n) { 1 } else { 0 }));
+        }
+    }
+    Value::Object(v)
+}
+fn tally(st: &Value, space: &str, name: &str, kind: &str) -> Option<u8> {
+    let s = st["spaces"].as_array()?.iter().find(|s| s["id"].as_str() == Some(space))?;
+    Some(match kind {
+        "fx" => (s["chase"]["name"].as_str() == Some(name)) as u8,
+        "onair" => truthy(&s["onAir"]) as u8,
+        "panic" => truthy(&s["panic"]) as u8,
+        _ => (!truthy(&s["panic"]) && name != "off" && is_live(s, name)) as u8,
+    })
 }

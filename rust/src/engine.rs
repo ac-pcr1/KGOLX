@@ -1,7 +1,7 @@
 //! Core engine: looks, fades, on-air lockout, work light (panic), timed shutoff, rooftop sensor,
 //! green screen trims, color temperature, versioned looks with rollback, chases (the main studio's hits),
 //! and whole-state snapshots for the peer copy. A line-for-line port of src/engine.js.
-use crate::config::{ChaseDef, Config, Controller, LookDef, SpaceCfg, LOOK_PRIORITY_DEFAULT};
+use crate::config::{ChaseDef, Config, Controller, GroupCfg, LookDef, SpaceCfg, LOOK_PRIORITY_DEFAULT};
 use crate::util::{clamp, iso, js_round, num, round1};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,14 @@ pub struct Engine {
     pub station_rig: std::collections::HashMap<String, Value>,
     /// rig_state changed and should be written to rig.json
     pub rig_dirty: bool,
+    /// Extra fixture profiles offered on the Patch screen (config/fixtures and the station's fixtures folder).
+    pub library: Map<String, Value>,
+    /// Rig changes not yet told to the panels: the space id, or null for the whole rig (the server drains these).
+    pub rig_notes: Vec<Value>,
+    /// The last 300 triggers (RossTalk, closures, Companion, panel) and what each one fired.
+    pub trigger_log: Vec<Value>,
+    /// Log lines caught while a trigger runs, so they can be tied to the input that caused them.
+    cap: Option<Vec<Value>>,
     last_tick: f64,
 }
 
@@ -204,7 +212,8 @@ impl Engine {
             station: crate::station::station_of(&config.raw), panel: crate::station::resolve_panel(&config.raw), warnings: chk.warnings,
             product: { let mut p = crate::station::product_of(&config.raw); p["logo"] = Value::Null; p },
             rundown_rows: None, rundown_next: 0,
-            rig_state: Map::new(), station_rig: std::collections::HashMap::new(), rig_dirty: false,
+            rig_state: Map::new(), station_rig: std::collections::HashMap::new(), rig_dirty: false, library: Map::new(), rig_notes: vec![],
+            trigger_log: vec![], cap: None,
             last_tick: 0.0,
         };
         for cfg in &config.spaces {
@@ -213,8 +222,9 @@ impl Engine {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
             let raw = config.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(cfg.id))).cloned().unwrap_or(json!({}));
+            e.station_rig.insert(cfg.id.clone(), raw.clone());
             e.add_space(cfg.clone(), saved, &raw)?;
-            e.station_rig.insert(cfg.id.clone(), raw);
+            e.rebuild_space(&cfg.id);
         }
         e.update_looks_tag();
         e.last_tick = (e.now)();
@@ -299,6 +309,7 @@ impl Engine {
         m.insert("type".into(), json!(typ));
         if let Value::Object(d) = data { for (k, v) in d { m.insert(k, v); } }
         let v = Value::Object(m);
+        if typ != "trigger" { if let Some(c) = self.cap.as_mut() { c.push(v.clone()); } }
         self.logs.push(v.clone());
         self.changed = true;
         v
@@ -989,7 +1000,7 @@ impl Engine {
         let now = self.now();
         if let Some(r) = snap.get("rig").and_then(|v| v.as_object()) {
             // the leader's rig edits come with its looks
-            if *r != self.rig_state { self.load_rig(&Value::Object(r.clone())); self.rig_dirty = true; }
+            if *r != self.rig_state { self.load_rig(&Value::Object(r.clone())); self.rig_dirty = true; self.rig_notes.push(Value::Null); }
         }
         if let Some(l) = snap.get("looks") {
             if let Ok(looks) = serde_json::from_value::<Looks>(l.clone()) { self.looks = looks; self.update_looks_tag(); }
@@ -1114,7 +1125,8 @@ impl Engine {
         let tail = if now["set"].as_bool() == Some(true) { "" } else { " (station file)" };
         let message = format!("Universe {u} sACN priority {before} to {}{tail}", now["priority"]);
         self.log("setup", json!({"by": by, "message": message}));
-        let mut r = json!({"ok": true, "universe": u, "message": message});
+        let tell = format!("Universe {u} now sends at {} (panic {}, backup {})", now["priority"], now["panic"], now["backup"]);
+        let mut r = json!({"ok": true, "universe": u, "message": tell});
         if let (Some(ro), Some(no)) = (r.as_object_mut(), now.as_object()) { for (k, v) in no { ro.insert(k.clone(), v.clone()); } }
         Ok(r)
     }
@@ -1122,7 +1134,7 @@ impl Engine {
     pub fn set_look_playback(&mut self, id: &str, name: &str, priority: Option<&Value>, intensity: Option<&Value>, by: &str) -> R {
         let def = self.look_def(id, name).cloned().ok_or_else(|| format!("Unknown look: {name}"))?;
         let mut next = def.clone();
-        match priority { Some(Value::Null) => next.priority = Some(LOOK_PRIORITY_DEFAULT), Some(v) => next.priority = Some(v.as_i64().filter(|x| (1..=10).contains(x)).ok_or("Look priority is a whole number from 1 to 10 (5 is normal)")?), None => {} }
+        match priority { Some(Value::Null) => next.priority = Some(LOOK_PRIORITY_DEFAULT), Some(v) => { let x = crate::rigedit::jn(Some(v)); next.priority = Some(Some(x).filter(|x| x.fract() == 0.0 && (1.0..=10.0).contains(x)).map(|x| x as i64).ok_or("Look priority is a whole number from 1 to 10 (5 is normal)")?) }, None => {} }
         match intensity { Some(Value::Null) => next.intensity = Some("ltp".into()), Some(v) => next.intensity = Some(v.as_str().unwrap_or("").to_lowercase()), None => {} }
         if let Some(i) = &next.intensity { if i != "ltp" && i != "htp" { return Err("Look intensity is ltp or htp".into()); } }
         let (p, i) = (next.playback_priority(), if next.htp() { "htp" } else { "ltp" });
@@ -1132,6 +1144,10 @@ impl Engine {
         let note = format!("Playback priority {p}, intensity {}", i.to_uppercase());
         let mut r = self.save_look(id, name, &next, by, &note)?;
         r["priority"] = json!(p); r["intensity"] = json!(i);
+        if r.get("message").map(|m| !crate::util::truthy(m)).unwrap_or(true) {
+            let lower = note.to_lowercase();
+            r["message"] = json!(format!("{}: P{}", def.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| name.to_string()), &lower[1..]));
+        }
         Ok(r)
     }
 
@@ -1260,8 +1276,6 @@ impl Engine {
 }
 
 impl Engine {
-    /// Take the rig edits (rig.json, or the leader's): each space named uses its edited patch and palettes, the
-    /// others go back to the station file. Groups stay as the station file has them in this build.
     /// The shared programmer PIN record, kept with the rig (rig_state._access) so it is saved in rig.json and
     /// goes to the peer copy with the patch. None clears it.
     pub fn programmer_access(&self) -> Option<&Value> { self.rig_state.get("_access") }
@@ -1279,17 +1293,282 @@ impl Engine {
         self.log("setup", json!({"by": by, "message": what}));
         Ok(json!({"ok": true, "message": what.replace("Programmer ", "")}))
     }
+    /// Take the rig edits (rig.json, or the leader's): each space named uses its edited patch, groups and
+    /// palettes, the others go back to the station file.
     pub fn load_rig(&mut self, v: &Value) {
         self.rig_state = v.as_object().cloned().unwrap_or_default();
         let ids: Vec<String> = self.spaces.keys().cloned().collect();
-        for id in ids {
-            let src = self.rig_state.get(&id).cloned().or_else(|| self.station_rig.get(&id).cloned()).unwrap_or(json!({}));
-            let s = self.spaces.get_mut(&id).unwrap();
-            s.rig = crate::rig::Rig::from_value(&src);
-            let rig = &s.rig;
-            s.group_fx = s.groups.iter().map(|(g, d)| (g.clone(), rig.group_fixtures(d.u, &d.ch))).collect();
-        }
+        for id in ids { self.rebuild_space(&id); }
         self.update_looks_tag();
         self.changed = true;
+    }
+}
+
+// ---------- rig: patch, groups, palettes (Setup screens, programmer only), as src/engine.js ----------
+impl Engine {
+    /// A space's rig as Setup edits it: the edited copy (rig.json) or the station file's.
+    pub fn rig_of(&self, id: &str) -> Value {
+        let src = self.rig_state.get(id).or_else(|| self.station_rig.get(id)).cloned().unwrap_or(json!({}));
+        let pick = |k: &str, d: Value| src.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(d);
+        json!({"fixtures": pick("fixtures", json!([])), "fixtureTypes": pick("fixtureTypes", json!({})), "groups": pick("groups", json!({})), "palettes": pick("palettes", json!({}))})
+    }
+    /// Groups as addresses and the fixtures each holds, from the space's rig. Universes only ever grow while running.
+    pub fn rebuild_space(&mut self, id: &str) {
+        let rig = self.rig_of(id);
+        let Some(s) = self.spaces.get_mut(id) else { return };
+        let mut groups = IndexMap::new();
+        let mut cfg_groups = IndexMap::new();
+        let mut universes = s.universes.clone();
+        let add_u = |u: u16, us: &mut Vec<u16>| if !us.contains(&u) { us.push(u); };
+        for (g, def) in rig["groups"].as_object().cloned().unwrap_or_default() {
+            let ch = def.get("ch").cloned().unwrap_or(Value::Null);
+            let gc = GroupCfg { u: def.get("u").filter(|v| !v.is_null()).cloned(), ch: ch.clone(), label: def.get("label").and_then(|l| l.as_str()).map(String::from) };
+            let empty = match &ch { Value::Null => true, Value::String(x) => x.is_empty(), Value::Array(a) => a.is_empty(), _ => false };
+            let uv = gc.u.as_ref().or(s.cfg.universe.as_ref()).map(crate::util::to_num).unwrap_or(f64::NAN);
+            let valid = uv.fract() == 0.0 && (1.0..=63999.0).contains(&uv);
+            if empty && !valid { groups.insert(g.clone(), Group { u: 0, ch: vec![] }); cfg_groups.insert(g, gc); continue; }
+            if !valid { eprintln!("Space {}, group {}: no valid universe", id, g); continue; }
+            let parsed = if empty { Ok(vec![]) } else { parse_channels(&ch) };
+            let Ok(list) = parsed else { eprintln!("Space {}, group {}: bad channel list", id, g); continue };
+            add_u(uv as u16, &mut universes);
+            groups.insert(g.clone(), Group { u: uv as u16, ch: list });
+            cfg_groups.insert(g, gc);
+        }
+        for f in rig["fixtures"].as_array().cloned().unwrap_or_default() {
+            let u = crate::rigedit::jn(f.get(2));
+            if u.fract() == 0.0 && (1.0..=63999.0).contains(&u) { add_u(u as u16, &mut universes); }
+        }
+        for u in &universes {
+            for b in [&mut s.cur, &mut s.from, &mut s.target] { b.entry(*u).or_insert_with(|| vec![0f32; 512]); }
+        }
+        s.rig = crate::rig::Rig::from_value(&rig);
+        let r = &s.rig;
+        s.group_fx = groups.iter().map(|(g, d): (&String, &Group)| (g.clone(), r.group_fixtures(d.u, &d.ch))).collect();
+        s.groups = groups;
+        s.cfg.groups = cfg_groups;
+        s.universes = universes;
+    }
+    /// The current version of every look in a space, for "what uses this" answers.
+    pub fn looks_now(&self, id: &str) -> Map<String, Value> {
+        self.looks.get(id).map(|m| m.keys().map(|n| (n.clone(), self.look_def(id, n).map(|d| serde_json::to_value(d).unwrap_or(json!({}))).unwrap_or(json!({})))).collect()).unwrap_or_default()
+    }
+    /// Groups the space's own settings depend on: those can't be deleted from Setup.
+    pub fn locked_groups(&self, id: &str) -> Map<String, Value> {
+        let mut out = Map::new();
+        let Some(s) = self.spaces.get(id) else { return out };
+        let c = &s.cfg;
+        if let Some(cc) = &c.cct { out.insert(cc.group.clone(), json!("It sets colour temperature for this space. Change that in the station file first.")); }
+        if let Some(w) = &c.work_lights { out.insert(w.group.clone(), json!("It is the work light group. Change that in the station file first.")); }
+        if let Some(t) = &c.trims { for g in t.keys() { out.insert(g.clone(), json!("It has a trim on the panel. Change that in the station file first.")); } }
+        for (n, ch) in &c.chases {
+            let lab = ch.get("label").and_then(|l| l.as_str()).filter(|l| !l.is_empty()).unwrap_or(n);
+            for st in ch.get("steps").and_then(|x| x.as_array()).cloned().unwrap_or_default() {
+                for g in st.get("groups").and_then(|x| x.as_object()).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                    out.entry(g).or_insert_with(|| json!(format!("Hit \"{}\" uses it. Change that in the station file first.", lab)));
+                }
+            }
+        }
+        out
+    }
+    /// What the Setup screens read (GET /api/setup/<space>/rig), as rigState in src/engine.js.
+    pub fn rig_view(&self, id: &str) -> Result<Value, String> {
+        let s = self.space(id)?;
+        let rig = self.rig_of(id);
+        let looks = self.looks_now(id);
+        let locked = self.locked_groups(id);
+        let groups: Map<String, Value> = rig["groups"].as_object().cloned().unwrap_or_default().into_iter().map(|(g, d)| {
+            let mut d = if d.is_object() { d } else { json!({}) };
+            if s.groups.contains_key(&g) {
+                let fx: Vec<Value> = s.group_fx.get(&g).map(|l| l.iter().map(|i| json!(s.rig.fixtures[*i].ch)).collect()).unwrap_or_default();
+                let used: Vec<Value> = looks.iter().filter(|(_, def)| def.get("groups").and_then(|x| x.get(&g)).map(|v| !v.is_null()).unwrap_or(false)
+                    || def.get("palettes").and_then(|x| x.get(&g)).map(crate::util::truthy).unwrap_or(false)).map(|(n, _)| json!(n)).collect();
+                d["fixtures"] = json!(fx); d["looks"] = json!(used); d["locked"] = locked.get(&g).cloned().unwrap_or(Value::Null);
+            }
+            (g, d)
+        }).collect();
+        let mut profiles: Map<String, Value> = self.library.iter().map(|(k, t)| { let mut t = t.clone(); t["library"] = json!(true); (k.clone(), t) }).collect();
+        if let Some(ft) = rig["fixtureTypes"].as_object() { for (k, t) in ft { profiles.insert(k.clone(), t.clone()); } }
+        let lk: Vec<Value> = looks.iter().map(|(n, d)| {
+            let def: Option<&LookDef> = self.look_def(id, n);
+            json!({"name": n, "label": d.get("label").filter(|l| crate::util::truthy(l)).cloned().unwrap_or(json!(n)), "layer": d.get("layer").cloned().unwrap_or(Value::Null),
+                "base": d.get("base").map(crate::util::truthy).unwrap_or(false), "priority": def.map(|d| d.playback_priority()).unwrap_or(LOOK_PRIORITY_DEFAULT),
+                "intensity": if def.map(|d| d.htp()).unwrap_or(false) { "htp" } else { "ltp" }})
+        }).collect();
+        // other spaces' fixtures, so the patch grid shows what is already taken on a shared universe
+        let others: Vec<Value> = self.spaces.iter().filter(|(k, _)| k.as_str() != id).flat_map(|(k, o)| {
+            let r = self.rig_of(k);
+            r["fixtures"].as_array().cloned().unwrap_or_default().into_iter().map(|f| {
+                let fp = crate::rigedit::jn(r["fixtureTypes"].get(crate::rigedit::js_str(f.get(1))).and_then(|t| t.get("footprint")));
+                let n = if fp.is_nan() || fp == 0.0 { 1.0 } else { fp.max(1.0) };
+                json!({"space": o.cfg.name, "ch": f[0], "u": f[2], "addr": f[3], "n": num(n), "label": f.get(4).filter(|l| crate::util::truthy(l)).cloned().unwrap_or(json!(""))})
+            }).collect::<Vec<_>>()
+        }).collect();
+        let mine = self.rig_state.get(id);
+        Ok(json!({"space": id, "name": s.cfg.name, "edited": mine.is_some(), "editedAt": mine.and_then(|r| r.get("at")).cloned().unwrap_or(Value::Null),
+            "editedBy": mine.and_then(|r| r.get("by")).cloned().unwrap_or(Value::Null),
+            "fixtures": rig["fixtures"], "fixtureTypes": rig["fixtureTypes"], "groups": groups, "palettes": rig["palettes"], "paletteKinds": crate::rigedit::palette_kinds(),
+            "profiles": profiles, "looks": lk, "lookPriorityDefault": LOOK_PRIORITY_DEFAULT, "priorities": Value::Object(self.universe_priorities()), "others": others}))
+    }
+    /// One edit from the Setup screens. Checks (args.check) only answer what would be affected.
+    pub fn edit_rig(&mut self, id: &str, action: &str, args: &Value, by: &str, override_: bool) -> R {
+        let (name, on_air) = { let s = self.space(id)?; (s.cfg.name.clone(), s.on_air) };
+        if action == "reset" {
+            if !self.rig_state.contains_key(id) { return Ok(json!({"ok": true, "message": "Already as the station file has it"})); }
+            if on_air && !override_ { return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Resetting the patch changes the output now. Override?", name)})); }
+            self.rig_state.remove(id);
+            self.rig_changed(id, "reset", by, "Patch reset to the station file");
+            return Ok(json!({"ok": true, "message": format!("{}: patch, groups and palettes back to the station file", name)}));
+        }
+        let old = self.rig_of(id);
+        let mut work = old.clone();
+        let others: Vec<Value> = self.spaces.iter().filter(|(k, _)| k.as_str() != id).map(|(k, o)| { let r = self.rig_of(k); json!({"space": o.cfg.name, "fixtures": r["fixtures"], "fixtureTypes": r["fixtureTypes"]}) }).collect();
+        let looks = self.looks_now(id);
+        let locked = self.locked_groups(id);
+        let empty = json!({});
+        let args = if args.is_object() { args } else { &empty };
+        let r = crate::rigedit::edit_rig(&mut work, action, args, &crate::rigedit::EditOpts { library: &self.library, others: &others, looks: &looks, locked: &locked })?;
+        if args.get("check").map(crate::util::truthy).unwrap_or(false) { return Ok(r); }
+        // Most edits change what this space is putting out right now, so they follow the on-air lockout.
+        if on_air && !override_ && action != "editGroup" {
+            let words: String = action.chars().map(|c| if c.is_ascii_uppercase() { format!(" {}", c.to_ascii_lowercase()) } else { c.to_string() }).collect();
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. This {} can change the output now. Override?", name, words)}));
+        }
+        work["at"] = json!(iso(self.now()));
+        work["by"] = json!(by);
+        self.rig_state.insert(id.to_string(), work);
+        self.rig_changed(id, action, by, r["message"].as_str().unwrap_or(""));
+        // A deleted fixture's recorded levels come out of the looks (new versions, so it can be rolled back).
+        if action == "deleteFixture" {
+            let ch = crate::rigedit::jn(r.get("deleted"));
+            if let Some(f) = old["fixtures"].as_array().and_then(|a| a.iter().find(|f| crate::rigedit::jn(f.get(0)) == ch)) {
+                let fp = crate::rigedit::jn(old["fixtureTypes"].get(crate::rigedit::js_str(f.get(1))).and_then(|t| t.get("footprint")));
+                let n = if fp.is_nan() || fp == 0.0 { 1 } else { (fp as i64).max(1) };
+                let (u, a0) = (crate::rigedit::js_str(f.get(2)), crate::rigedit::jn(f.get(3)) as i64);
+                let dead: std::collections::HashSet<String> = (0..n).map(|i| format!("{}/{}", u, a0 + i)).collect();
+                let note = format!("Channel {} deleted from the patch", crate::rigedit::js_str(r.get("deleted")));
+                for l in r["looks"].as_array().cloned().unwrap_or_default() {
+                    let look = l["look"].as_str().unwrap_or("").to_string();
+                    let Some(def) = self.look_def(id, &look).cloned() else { continue };
+                    let Some(chs) = def.channels.clone() else { continue };
+                    let kept: IndexMap<String, f64> = chs.iter().filter(|(k, _)| !dead.contains(*k)).map(|(k, v)| (k.clone(), *v)).collect();
+                    if kept.len() != chs.len() { let mut d = def.clone(); d.channels = Some(kept); self.save_look(id, &look, &d, by, &note)?; }
+                }
+            }
+        }
+        Ok(r)
+    }
+    fn rig_changed(&mut self, id: &str, action: &str, by: &str, note: &str) {
+        self.rebuild_space(id);
+        self.update_looks_tag();
+        self.rig_dirty = true;
+        self.changed = true;
+        self.log("rig", json!({"space": id, "action": action, "by": by, "message": note}));
+        self.retarget(id, Some(0.0));
+        self.rig_notes.push(json!(id));
+    }
+}
+
+// ---------- trigger-to-look log and TSL destinations (same as src/engine.js) ----------
+impl Engine {
+    /// commands::exec wraps each trigger so the log lines it causes are tied to the input that caused them, e.g.
+    /// RossTalk "GPI 3" from 10.1.2.3 fired Studio Night, or was refused by the on-air lockout.
+    pub fn begin_trigger(&mut self) -> Option<Vec<Value>> { self.cap.replace(vec![]) }
+    pub fn end_trigger(&mut self, prev: Option<Vec<Value>>, input: Value, result: Option<&Value>, err: Option<&str>) -> Value {
+        let caused = std::mem::replace(&mut self.cap, prev).unwrap_or_default();
+        let s = |e: &Value, k: &str| e.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+        let mut did = vec![];
+        for e in &caused {
+            let sp = s(e, "space");
+            let where_ = match sp.as_deref() {
+                Some("all") => "All spaces".to_string(),
+                Some(id) if !id.is_empty() => self.spaces.get(id).map(|x| x.cfg.name.clone()).unwrap_or_else(|| id.to_string()),
+                _ => String::new(),
+            };
+            let spv = e.get("space").cloned().unwrap_or(Value::Null);
+            let d = match s(e, "type").as_deref().unwrap_or("") {
+                "fire" => {
+                    let look = e.get("look").cloned().unwrap_or(Value::Null);
+                    let ln = look.as_str().unwrap_or("");
+                    let label = if !ln.is_empty() && self.spaces.contains_key(sp.as_deref().unwrap_or("")) {
+                        self.look_def(sp.as_deref().unwrap_or(""), ln).and_then(|d| d.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| ln.to_string())
+                    } else { crate::rigedit::js_str(Some(&look)) };
+                    json!({"kind": "fire", "space": spv, "look": look, "text": format!("{}: {}", where_, label)})
+                }
+                "chase" => json!({"kind": "fx", "space": spv, "chase": e["chase"], "text": format!("{}: FX {}", where_, crate::rigedit::js_str(e.get("chase")))}),
+                "onair" => json!({"kind": "onair", "space": spv, "text": format!("{}: {}", where_, if crate::util::truthy(&e["on"]) { "on air" } else { "off air" })}),
+                "panic" => json!({"kind": "panic", "space": spv, "text": format!("{}: work light on", where_)}),
+                "release" => json!({"kind": "release", "space": spv, "text": format!("{}: work light off", where_)}),
+                "rundown" => json!({"kind": "rundown", "text": "Rundown changed"}),
+                "refused" => json!({"kind": "refused", "space": spv, "text": format!("{}refused ({})", if where_.is_empty() { String::new() } else { format!("{}: ", where_) }, crate::rigedit::js_str(e.get("reason")))}),
+                "unmapped" => json!({"kind": "unmapped", "text": "Not mapped to anything"}),
+                _ => continue,
+            };
+            did.push(d);
+        }
+        let bad = did.iter().any(|d| d["kind"] == "refused" || d["kind"] == "unmapped");
+        let ok = err.is_none() && result.map(|r| r.get("ok") != Some(&json!(false)) && !r.get("refused").map(crate::util::truthy).unwrap_or(false)).unwrap_or(true) && !bad;
+        let mut entry = Map::new();
+        entry.insert("t".into(), json!(iso(self.now())));
+        if let Value::Object(i) = &input { for (k, v) in i { entry.insert(k.clone(), v.clone()); } }
+        entry.insert("ok".into(), json!(ok));
+        entry.insert("did".into(), json!(did));
+        let rmsg = result.and_then(|r| r.get("message")).filter(|m| crate::util::truthy(m));
+        let message = match err { Some(e) => Some(e.to_string()), None if did.is_empty() => rmsg.map(|m| crate::rigedit::js_str(Some(m))), _ => None };
+        if let Some(m) = &message { entry.insert("message".into(), json!(m.chars().take(160).collect::<String>())); }
+        let entry = Value::Object(entry);
+        self.trigger_log.push(entry.clone());
+        if self.trigger_log.len() > 300 { let n = self.trigger_log.len() - 300; self.trigger_log.drain(..n); }
+        let texts: Vec<String> = did.iter().map(|d| d["text"].as_str().unwrap_or("").to_string()).collect();
+        let summary = if !texts.is_empty() { texts.join("; ") } else { message.clone().map(|m| m.chars().take(160).collect()).unwrap_or_else(|| "nothing".into()) };
+        self.log("trigger", json!({"source": input["source"], "input": input["input"], "by": input["by"], "ok": ok, "did": summary}));
+        entry
+    }
+    /// The last n triggers (1 to 300), newest first, optionally from one source.
+    pub fn triggers(&self, n: i64, source: Option<&str>) -> Vec<Value> {
+        let l: Vec<&Value> = self.trigger_log.iter().filter(|e| source.map(|s| e["source"] == json!(s)).unwrap_or(true)).collect();
+        let n = n.clamp(1, 300) as usize;
+        l[l.len().saturating_sub(n)..].iter().rev().map(|v| (*v).clone()).collect()
+    }
+
+    /// Per space: {protocol: udp|tcp|off, host, port, version: 3.1|5, index, screen, label}. The station file's space
+    /// "tsl" is the default; a programmer's Setup edit (rig _tsl) replaces it and goes to the peer copy.
+    pub fn tsl_config(&self, id: &str) -> Option<Value> {
+        let set = self.rig_state.get("_tsl").and_then(|m| m.get(id)).filter(|v| !v.is_null());
+        let c = set.or_else(|| self.station_rig.get(id).and_then(|r| r.get("tsl")).filter(|v| !v.is_null()))?;
+        let mut v = crate::tsl::norm_tsl(c);
+        v["from"] = json!(if set.is_some() { "setup" } else { "station" });
+        Some(v)
+    }
+    pub fn tsl_configs(&self) -> Map<String, Value> {
+        self.spaces.keys().map(|id| (id.clone(), self.tsl_config(id).unwrap_or(Value::Null))).collect()
+    }
+    pub fn set_tsl(&mut self, id: &str, cfg: Option<&Value>, by: &str) -> R {
+        let name = self.space(id)?.cfg.name.clone();
+        let mut all = self.rig_state.get("_tsl").and_then(|m| m.as_object()).cloned().unwrap_or_default();
+        let msg = match cfg {
+            None => { all.remove(id); format!("{} tally back to the station file", name) }
+            Some(cfg) => {
+                let c = crate::tsl::norm_tsl(cfg);
+                let (host, port, idx, v5) = (c["host"].as_str().unwrap_or(""), c["port"].as_f64().unwrap_or(0.0), c["index"].as_f64().unwrap_or(0.0), c["version"] == "5");
+                let off = c["protocol"] == "off";
+                if !off {
+                    if host.is_empty() || host.len() > 253 || !host.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-') { return Err("TSL host is an IP address or host name".into()); }
+                    if !(1.0..=65535.0).contains(&port) { return Err("TSL port is 1 to 65535".into()); }
+                    if !(0.0..=(if v5 { 65534.0 } else { 126.0 })).contains(&idx) { return Err(if v5 { "TSL 5 index is 0 to 65534" } else { "TSL 3.1 address is 0 to 126" }.into()); }
+                }
+                let m = if off { format!("{} tally off", name) } else {
+                    format!("{} tally to {}:{} ({}, TSL {}, index {})", name, host, c["port"], c["protocol"].as_str().unwrap_or("").to_uppercase(), c["version"].as_str().unwrap_or(""), c["index"])
+                };
+                all.insert(id.to_string(), c);
+                m
+            }
+        };
+        if all.is_empty() { self.rig_state.remove("_tsl"); } else { self.rig_state.insert("_tsl".into(), Value::Object(all)); }
+        self.update_looks_tag();
+        self.rig_dirty = true;
+        self.log("setup", json!({"by": by, "message": msg}));
+        self.rig_notes.push(Value::Null);
+        self.changed = true;
+        Ok(json!({"ok": true, "space": id, "tsl": self.tsl_config(id), "message": msg}))
     }
 }
