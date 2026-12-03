@@ -86,6 +86,8 @@ export class Engine {
       sensor: cfg.sensor ? { auto: false, lux: null, smooth: null, hold: false, trim: 0, floor: cfg.sensor.floor ?? 0, ceiling: cfg.sensor.ceiling ?? 100, level: null, applied: null } : null,
       lastActivity: this.now(), shutoffWarned: false,
       chase: null, // {name, step, stepAt, startedAt, endsAt, loop, prevLook, source, by}
+      preview: null, // a look being edited, shown live in place of the look
+      stack: [],     // "ltp" spaces: looks in the order fired; each holds only the addresses it names
     };
     this.spaces.set(cfg.id, S);
     this.looks[cfg.id] = {};
@@ -195,18 +197,38 @@ export class Engine {
     if (S.chase) {
       // A chase step sits on top of the look that was up before: groups the step names are replaced,
       // everything else (talent light, for instance) stays as the look had it.
-      const base = S.chase.prevLook && S.chase.prevLook !== 'auto' ? this.lookDef(S.id, S.chase.prevLook) : null;
-      const out = this._render(S, base);
+      const out = S.cfg.ltp ? this._renderStack(S) : this._render(S, S.chase.prevLook && S.chase.prevLook !== 'auto' ? this.lookDef(S.id, S.chase.prevLook) : null);
       const step = this.chaseDef(S.id, S.chase.name)?.steps[S.chase.step];
       if (step) this._applyDef(S, step, out, { cct: false });
       return out;
     }
+    if (S.preview) return this._render(S, S.preview);
+    if (S.cfg.ltp) return this._renderStack(S);
     if (S.sensor && S.sensor.auto && S.sensor.level != null) return this._renderLevel(S, S.sensor.level);
     const def = S.look ? this.lookDef(S.id, S.look) : null;
     if (S.sensor && def && def.level != null && S.sensor.trim) {
       return this._renderLevel(S, clamp(def.level + S.sensor.trim, 0, 100));
     }
     return this._render(S, def);
+  }
+
+  // Latest takes precedence, as an Eos fader stack: each look writes only the addresses it names,
+  // so a scenic look fired after a talent look changes the set and leaves the talent light alone.
+  _renderStack(S) {
+    const out = this._render(S, null);
+    for (const name of S.stack) { const d = this.lookDef(S.id, name); if (d) this._applyDef(S, d, out); }
+    return out;
+  }
+  _push(S, name) {
+    const def = this.lookDef(S.id, name);
+    if (!def) return;
+    if (def.base || name === 'off') S.stack = [];
+    S.stack = S.stack.filter(n => n !== name);
+    S.stack.push(name);
+    if (S.stack.length > 8) S.stack.shift();
+  }
+  _stackLabel(S) {
+    return S.stack.map(n => this.lookDef(S.id, n)?.label || n).join(' + ') || null;
   }
 
   _retarget(S, fadeSec) {
@@ -240,11 +262,13 @@ export class Engine {
     if (!def) throw new Error(`Unknown look "${look}" for ${S.cfg.name}`);
     if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
       this.log('refused', { space: spaceId, look, source, by, reason: 'on-air lockout' });
-      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Fire from the control room, or confirm the override.` };
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Locked.` };
     }
     const stoppedChase = S.chase ? S.chase.name : null;
     S.chase = null;
+    S.preview = null;
     S.look = look;
+    if (S.cfg.ltp) { this._push(S, look); for (const n of def.then || []) this._push(S, n); }
     if (S.sensor) S.sensor.auto = false;
     this._touch(S);
     this._retarget(S, fade ?? def.fade);
@@ -316,6 +340,36 @@ export class Engine {
     return { ok: true };
   }
 
+  // Show a look being edited live, in place of the look. def null ends the preview.
+  setPreview(spaceId, def, { source = 'api', by = source, override = false, fade = 0.3 } = {}) {
+    const S = this.space(spaceId);
+    if (def && S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
+      this.log('refused', { space: spaceId, preview: true, source, by, reason: 'on-air lockout' });
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Preview refused.` };
+    }
+    const was = !!S.preview;
+    S.preview = def ? { groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) } : null;
+    if (def && S.chase) { S.look = S.chase.prevLook; S.chase = null; }
+    this._touch(S);
+    this._retarget(S, fade);
+    if (was !== !!def) this.log('preview', { space: spaceId, on: !!def, by });
+    return { ok: true, preview: !!def };
+  }
+  // Delete a recorded look. Looks from the station file stay; edit them instead.
+  deleteLook(spaceId, name, { by = 'api' } = {}) {
+    const S = this.space(spaceId);
+    const rec = this.looks[spaceId]?.[name];
+    if (!rec) throw new Error(`Unknown look ${name}`);
+    if (S.cfg.looks && name in S.cfg.looks) throw new Error(`${name}: station file look. Cannot delete.`);
+    if (S.look === name || S.chase?.prevLook === name || S.stack.includes(name)) throw new Error(`${name}: live. Fire another look first.`);
+    if ([...(S.cfg.dayparts || []), ...(S.cfg.specials || []), ...(S.cfg.presets || [])].includes(name)) throw new Error(`${name}: on panel. Cannot delete.`);
+    delete this.looks[spaceId][name];
+    this._updateLooksTag();
+    this.persist(this.looks);
+    this.log('delete', { space: spaceId, look: name, versions: rec.versions.length, by });
+    this.onChange('space', spaceId);
+    return { ok: true, deleted: name };
+  }
   // ---------- chases (the "hits" bank) ----------
   chaseDef(spaceId, name) { return this.space(spaceId).cfg.chases?.[name] || null; }
   _stepMs(step) { return Math.max(50, ((step.fade ?? 0) + (step.hold ?? 0.5)) * 1000); }
@@ -326,15 +380,16 @@ export class Engine {
     if (!def || !def.steps?.length) throw new Error(`Unknown chase "${name}" for ${S.cfg.name}`);
     if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
       this.log('refused', { space: spaceId, chase: name, source, by, reason: 'on-air lockout' });
-      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Fire from the control room, or confirm the override.` };
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Locked.` };
     }
     if (S.panic) {
       this.log('refused', { space: spaceId, chase: name, source, by, reason: 'work light on' });
-      return { ok: false, refused: 'work light', message: `${S.cfg.name} has the work light on. Release it first.` };
+      return { ok: false, refused: 'work light', message: `${S.cfg.name} PANIC active. Release first.` };
     }
     const now = this.now();
     const doLoop = loop ?? !!def.loop;
     const prevLook = S.chase ? S.chase.prevLook : S.look; // a hit fired over a hit still returns to the look underneath
+    S.preview = null;
     S.chase = { name, step: 0, stepAt: now, startedAt: now, endsAt: doLoop ? null : now + (def.runSec ?? 20) * 1000, loop: doLoop, prevLook, source, by };
     if (S.sensor) S.sensor.auto = false;
     this._touch(S);
@@ -348,7 +403,7 @@ export class Engine {
     if (!S.chase) return { ok: true, running: false };
     if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
       this.log('refused', { space: spaceId, chase: S.chase.name, action: 'stop', source, by, reason: 'on-air lockout' });
-      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Stop it from the control room, or confirm the override.` };
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Locked.` };
     }
     const { name, prevLook } = S.chase;
     const def = this.chaseDef(spaceId, name);
@@ -397,7 +452,7 @@ export class Engine {
     const S = this.space(spaceId);
     if (!S.sensor) throw new Error(`${S.cfg.name} has no light sensor`);
     if (auto !== undefined && S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
-      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air.` };
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Locked.` };
     }
     if (auto !== undefined) { S.sensor.auto = !!auto; if (auto) S.look = 'auto'; }
     if (hold !== undefined) S.sensor.hold = !!hold;
@@ -428,12 +483,13 @@ export class Engine {
     const v = (rec.versions.at(-1)?.v || 0) + 1;
     const prev = rec.current ? this.lookDef(spaceId, name) : null;
     const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
+    for (const k of ['layer', 'base', 'then']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
     rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
     rec.current = v;
     this._updateLooksTag();
     this.log('save', { space: spaceId, look: name, version: v, by, note });
     this.persist(this.looks);
-    if (S.look === name) this._retarget(S, 1);
+    if (S.look === name || S.stack.includes(name)) this._retarget(S, 1);
     return { ok: true, version: v };
   }
   // Save what the space is putting out right now as a look (channel levels)
@@ -520,6 +576,7 @@ export class Engine {
       const remain = S.fading ? Math.max(0, S.fadeStart + S.fadeMs - now) : 0;
       spaces[S.id] = {
         look: S.look, onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, trims: { ...S.trims }, cct: S.cct,
+        preview: S.preview, stack: [...S.stack],
         sensor: S.sensor ? { ...S.sensor } : null, idleMs: now - S.lastActivity, shutoffWarned: S.shutoffWarned,
         fadeRemainingMs: remain, cur: sparse(S.cur), target: sparse(S.target),
         chase: S.chase ? { name: S.chase.name, step: S.chase.step, stepElapsedMs: now - S.chase.stepAt, runElapsedMs: now - S.chase.startedAt,
@@ -531,10 +588,13 @@ export class Engine {
   importState(snap, { resumeFades = true } = {}) {
     const now = this.now();
     if (snap.looks) { this.looks = structuredClone(snap.looks); this._updateLooksTag(); }
+
     for (const [id, x] of Object.entries(snap.spaces || {})) {
       const S = this.spaces.get(id);
       if (!S) continue;
       S.look = x.look; S.onAir = !!x.onAir; S.panic = !!x.panic; S.linkedTo = x.linkedTo || null;
+      S.preview = x.preview || null;
+      S.stack = (x.stack || []).filter(n => this.looks[id]?.[n]);
       for (const g of Object.keys(S.trims)) if (x.trims && g in x.trims) S.trims[g] = x.trims[g];
       if (S.cfg.cct && x.cct != null) S.cct = x.cct;
       if (S.sensor && x.sensor) Object.assign(S.sensor, x.sensor);
@@ -600,8 +660,10 @@ export class Engine {
         const def = S.look && S.look !== 'auto' ? this.lookDef(S.id, S.look) : null;
         return {
           id: S.id, name: S.cfg.name, kind: S.cfg.kind, look: S.look, groups: Object.keys(S.groups),
-          lookLabel: S.chase ? `Hit: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : def?.label || null,
-          onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo,
+          lookLabel: S.chase ? `Hit: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : S.cfg.ltp ? this._stackLabel(S) : def?.label || null,
+          stack: S.cfg.ltp ? [...S.stack] : null, sections: S.cfg.sections || null,
+          onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, preview: !!S.preview,
+          groupLabels: Object.fromEntries(Object.entries(S.cfg.groups || {}).filter(([, d]) => d.label).map(([g, d]) => [g, d.label])),
           fading: S.fading, fadeProgress: S.fading && S.fadeMs ? round1(Math.min(1, (now - S.fadeStart) / S.fadeMs)) : 1,
           trims: S.cfg.trims ? Object.fromEntries(Object.entries(S.cfg.trims).map(([g, label]) => [g, { label, value: S.trims[g] }])) : null,
           cct: S.cfg.cct ? { kelvin: S.cct, min: S.cfg.cct.min, max: S.cfg.cct.max } : null,
@@ -611,7 +673,7 @@ export class Engine {
           hits: S.cfg.hits ? S.cfg.hits.filter(n => S.cfg.chases?.[n]).map(n => ({ name: n, label: S.cfg.chases[n].label || n, loop: !!S.cfg.chases[n].loop, runSec: S.cfg.chases[n].loop ? null : S.cfg.chases[n].runSec ?? 20, steps: S.cfg.chases[n].steps.length })) : null,
           chase: S.chase ? { name: S.chase.name, label: S.cfg.chases?.[S.chase.name]?.label || S.chase.name, step: S.chase.step + 1, steps: S.cfg.chases?.[S.chase.name]?.steps.length || 0,
             loop: S.chase.loop, remainingSec: S.chase.endsAt == null ? null : Math.max(0, Math.round((S.chase.endsAt - now) / 1000)), returnTo: S.chase.prevLook } : null,
-          looks: Object.entries(this.looks[S.id]).map(([name, rec]) => ({ name, label: this.lookDef(S.id, name).label || name, version: rec.current, versions: rec.versions.length })),
+          looks: Object.entries(this.looks[S.id]).map(([name, rec]) => ({ name, label: this.lookDef(S.id, name).label || name, layer: this.lookDef(S.id, name).layer || null, version: rec.current, versions: rec.versions.length, recorded: !(S.cfg.looks && name in S.cfg.looks) })),
         };
       }),
     };

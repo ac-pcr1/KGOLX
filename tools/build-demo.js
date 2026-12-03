@@ -37,3 +37,25 @@ for (const id of stations) {
   for (const n of names) fs.writeFileSync(path.join(ROOT, 'dist', n), out);
   console.log(`Wrote ${names.map(n => `dist/${n}`).join(' and ')} (${Math.round(out.length / 1024)} KB)`);
 }
+
+// Panel v2 Studio designs: dist/demo-<station>-<design>.html, same in-page engine, the v2 shell and one design.
+const DESIGNS = ['touch', 'rundown', 'dual'];
+for (const id of stations) {
+  const config = JSON.parse(read(`config/stations/${id}.json`));
+  const title = config.panel?.title || config.controller?.name || 'KGOLX';
+  for (const d of DESIGNS) {
+    const js = [
+      strip(read('src/station.js')), strip(read('src/engine.js')), strip(read('public/demo-backend.js')),
+      `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)});`,
+      'window.LX_BACKEND.demo = true;',
+      read('public/v2/core.js'), read(`public/v2/design-${d}.js`),
+    ].join('\n').replace(/<\/script/gi, '<\\/script');
+    const out = read(`public/${d}.html`)
+      .replace('<link rel="stylesheet" href="v2/core.css">', () => `<style>\n${read('public/v2/core.css')}\n</style>`)
+      .replace(/<script src="v2\/core.js"><\/script>\s*<script src="v2\/design-[a-z]+.js"><\/script>/, () => `<script type="module">\n${js}\n</script>`)
+      .replace(/<title>[^<]*<\/title>/, `<title>${title} · Studio ${d} (demo)</title>`);
+    const n = `demo-${id}-${d}.html`;
+    fs.writeFileSync(path.join(ROOT, 'dist', n), out);
+    console.log(`Wrote dist/${n} (${Math.round(out.length / 1024)} KB)`);
+  }
+}

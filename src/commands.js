@@ -30,6 +30,8 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
       const frames = Object.fromEntries(Object.entries(cmd.frames || {}).map(([u, b64]) => [u, decodeB64(b64)]));
       return engine.captureLook(cmd.space, cmd.look, frames, { by: o.by, label: cmd.label });
     }
+    case 'preview': return engine.setPreview(cmd.space, cmd.def || null, { ...o, fade: cmd.fade });
+    case 'deleteLook': return engine.deleteLook(cmd.space, cmd.look, { by: o.by });
     case 'rollback': return engine.rollback(cmd.space, cmd.look, cmd.version, { by: o.by });
     case 'chase': return engine.fireChase(cmd.space, cmd.chase, { ...o, loop: cmd.loop });
     case 'stopChase': return engine.stopChase(cmd.space, o);

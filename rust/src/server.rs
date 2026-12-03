@@ -591,7 +591,33 @@ impl Server {
                 let skip = c.recent.len().saturating_sub(n);
                 ok(Value::Array(c.recent.iter().skip(skip).cloned().collect()))
             }
-            ("GET", ["config"]) => { let c = lock(&self.core); ok(self.hello(&c)) }
+            ("GET", ["config"]) => {
+                let c = lock(&self.core);
+                let mut h = self.hello(&c);
+                let mut ctl = self.raw.get("controller").cloned().unwrap_or(json!({}));
+                if let Some(o) = ctl.as_object_mut() { o.remove("redundancy"); }
+                let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
+                    let id = s["id"].as_str().unwrap_or("");
+                    json!({"id": id, "name": s["name"], "priority": s.get("priority").cloned().unwrap_or(json!(150)),
+                        "idleShutoffMin": s.get("idleShutoffMin").cloned().unwrap_or(json!(0)),
+                        "universes": c.e.spaces.get(id).map(|x| x.universes.clone()).unwrap_or_default(),
+                        "looks": s.get("looks").and_then(|l| l.as_object()).map(|l| l.len()).unwrap_or(0)})
+                }).collect();
+                if let Some(o) = h.as_object_mut() {
+                    o.insert("triggers".into(), self.raw.get("triggers").cloned().unwrap_or(json!({})));
+                    o.insert("controllerCfg".into(), ctl);
+                    o.insert("spaces".into(), Value::Array(spaces));
+                }
+                ok(h)
+            }
+            ("GET", ["looks", sp, lk]) => { let c = lock(&self.core); ok(c.e.look_def(sp, lk).map(|d| serde_json::to_value(d).unwrap()).unwrap_or(json!({"error": "not found"}))) }
+            ("GET", ["spaces", id, "patch"]) => {
+                let c = lock(&self.core);
+                let Some(sp) = c.e.spaces.get(*id) else { return Some(Err(format!("Unknown space: {}", id))) };
+                let raw = self.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(id))).cloned().unwrap_or(json!({}));
+                let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
+                ok(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({}))}))
+            }
             ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
 
@@ -625,6 +651,8 @@ impl Server {
                 let frames: Map<String, Value> = rx.snapshot(&us).into_iter().map(|(u, f)| (u.to_string(), json!(b64_encode(&f)))).collect();
                 return sub(cmd(vec![("op", json!("capture")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("by", by("panel")), ("frames", Value::Object(frames))]));
             }
+            ("POST", ["spaces", id, "looks", lk, "delete"]) => return sub(cmd(vec![("op", json!("deleteLook")), ("space", json!(id)), ("look", json!(lk)), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "preview"]) => return sub(cmd(vec![("op", json!("preview")), ("space", json!(id)), ("def", b["def"].clone()), ("override", ov()), ("source", json!("panel")), ("by", by("panel"))])),
             ("POST", ["spaces", id, "looks", lk, "rollback"]) => return sub(cmd(vec![("op", json!("rollback")), ("space", json!(id)), ("look", json!(lk)), ("version", b["version"].clone()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "chase"]) => return sub(cmd(vec![("op", json!("chase")), ("space", json!(id)), ("chase", b["chase"].clone()), ("loop", b["loop"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "chase", "stop"]) => return sub(cmd(vec![("op", json!("stopChase")), ("space", json!(id)), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),

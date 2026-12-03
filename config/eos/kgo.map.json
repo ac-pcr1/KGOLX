@@ -1,5 +1,5 @@
 {
-  "_about": "Which Eos cue becomes which KGOLX look, and which Eos effect becomes which hit, for the KGO main studio. tools/eos-import.js reads this with the show's ASCII export and rewrites the main space of config/stations/kgo.json. A cue is \"list/cue\"; a list of cues is layered like Eos faders (the later cue takes the channels its list holds). Edit this file, not the station file, then rerun the importer.",
+  "_about": "Which Eos cue becomes which KGOLX look, and which Eos effect becomes which hit, for the KGO Studio. Mapped from the operator macro page (magic sheet 3.5): talent macros 70 to 80 and Promo, scenic cues in lists 6 and 101 to 104, blackout macro 2003. Each look holds only the addresses its Eos list (or sub) holds and they stack latest-takes-precedence, as the Eos faders do. tools/eos-import.js reads this with the show's ASCII export and rewrites the Studio space of config/stations/kgo.json. Edit this file, not the station file, then rerun the importer.",
   "station": "kgo",
   "space": "main",
   "showName": "KGO_Studio_022024.asc",
@@ -12,112 +12,170 @@
   "dayparts": [
     "am",
     "midday",
+    "midday_2",
     "pm",
-    "pm2",
-    "night"
+    "night",
+    "wknd_am",
+    "wknd_pm",
+    "wknd_night",
+    "atg_2",
+    "couch",
+    "promo"
   ],
   "specials": [
+    "set_am",
+    "set_midday",
+    "set_pm",
+    "set_night",
     "atg",
     "dubs",
-    "election",
     "bth",
-    "promo",
-    "interview"
+    "election"
   ],
   "looks": {
     "am": {
-      "cue": [
-        "132/1",
-        "6/1"
-      ],
+      "cue": "132/1",
       "label": "Morning",
-      "why": "Eos macro 70 Morning: list 132 cue 1 and list 6 cue 1"
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 70: list 132 cue 1, then scenic 6/1",
+      "then": [
+        "set_am"
+      ]
     },
     "midday": {
       "cue": "133/1",
       "label": "Midday",
-      "why": "Eos macro 71 Midday: list 133 cue 1"
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 71: list 133 cue 1"
+    },
+    "midday_2": {
+      "cue": "226/1",
+      "label": "Midday 2",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 80: list 226 cue 1"
     },
     "pm": {
-      "cue": [
-        "35/2",
-        "6/3"
-      ],
+      "cue": "35/2",
       "label": "Afternoon",
-      "why": "Eos macro 72 Afternoon: list 35 cue 2 and list 6 cue 3"
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 72: list 35 cue 2, then scenic 6/3",
+      "then": [
+        "set_pm"
+      ]
     },
     "pm2": {
       "cue": "35/3",
       "label": "Afternoon 2",
-      "why": "Eos macro 73 Afternoon 2: list 35 cue 3"
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 73: list 35 cue 3. Not on the operator page; kept for the PM2 RossTalk trigger"
     },
     "night": {
       "cue": "35/4",
       "label": "Night",
-      "why": "Eos macro 74 Night: list 35 cue 4"
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 74: list 35 cue 4"
     },
-    "interview": {
-      "cue": "32/1",
-      "label": "Interview",
-      "why": "List 32 INTD Base Look (INTD is the interview set); no macro fires it",
-      "ask": "no Eos macro fires INTD Base Look; is it the interview look?"
+    "wknd_am": {
+      "cue": "140/1",
+      "label": "Weekend Morning",
+      "layer": "talent",
+      "why": "Macro 75: list 140 cue 1"
     },
-    "atg": {
-      "cue": [
-        "35/4",
-        "1/49"
-      ],
-      "label": "ATG",
-      "why": "Eos macro 49 ATG: cue 49 on the main list, built over Night",
-      "ask": "the specials run on the main playback over whatever daypart is up; I built them over Night. Should any sit over another daypart?"
+    "wknd_night": {
+      "cue": "140/2",
+      "label": "Weekend Night",
+      "layer": "talent",
+      "why": "Macro 76: list 140 cue 2"
     },
-    "dubs": {
-      "cue": [
-        "35/4",
-        "1/50.1"
-      ],
-      "label": "Dubs ATG",
-      "why": "Eos macro 50 DUBS ATG: cue 50.1 on the main list, built over Night"
+    "wknd_pm": {
+      "cue": "140/3",
+      "label": "Weekend Afternoon",
+      "layer": "talent",
+      "why": "Macro 78: list 140 cue 3"
     },
-    "election": {
-      "cue": [
-        "35/4",
-        "1/600"
-      ],
-      "label": "Election",
-      "why": "Eos macro 600 ELECTION: cue 600 on the main list, built over Night"
+    "atg_2": {
+      "cue": "230/1",
+      "label": "ATG 2",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 79: list 230 cue 1"
     },
-    "bth": {
-      "cue": [
-        "35/4",
-        "1/100"
-      ],
-      "label": "BTH",
-      "why": "Eos macro 99 BTH: cue 100 on the main list, built over Night"
+    "couch": {
+      "sub": 1,
+      "chans": {
+        "1030": 55
+      },
+      "label": "Couch",
+      "layer": "talent",
+      "why": "Macro 77: sub 1 (Couch) at full and channel 1030 at 55; the other talent macros take both out"
     },
     "promo": {
-      "cue": [
-        "35/4",
-        "1/10"
-      ],
+      "cue": "5/10",
       "label": "Promo",
-      "why": "Eos macro 10 PROMO: cue 10 on the main list, built over Night"
+      "layer": "talent",
+      "why": "Operator page Q 5/10"
+    },
+    "set_am": {
+      "cue": "6/1",
+      "label": "Morning Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/1"
+    },
+    "set_midday": {
+      "cue": "6/2",
+      "label": "Mid Day Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/2"
+    },
+    "set_pm": {
+      "cue": "6/3",
+      "label": "Afternoon Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/3"
+    },
+    "set_night": {
+      "cue": "6/4",
+      "label": "Night Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/4"
+    },
+    "atg": {
+      "cue": "101/1",
+      "label": "ATG",
+      "layer": "scenic",
+      "why": "Scenic Q 101/1"
+    },
+    "dubs": {
+      "cue": "102/1",
+      "label": "Dubs",
+      "layer": "scenic",
+      "why": "Scenic Q 102/1"
+    },
+    "bth": {
+      "cue": "104/1",
+      "label": "BTH",
+      "layer": "scenic",
+      "why": "Scenic Q 104/1"
+    },
+    "election": {
+      "cue": "103/1",
+      "label": "Election",
+      "layer": "scenic",
+      "why": "Scenic Q 103/1"
     },
     "off": {
       "groups": {},
-      "label": "Off",
-      "fade": 5
-    },
-    "work": {
-      "groups": {
-        "work_lights": 100
-      },
-      "label": "Work light",
-      "fade": 0
+      "label": "Blackout",
+      "fade": 5,
+      "base": true,
+      "why": "Macro 2003 Go to Cue Out"
     }
-  },
-  "groupNames": {
-    "69": "work_lights"
   },
   "hits": {
     "niners": {
@@ -126,7 +184,7 @@
       "effect": "91",
       "base": [
         "35/4",
-        "1/49"
+        "101/1"
       ],
       "fade": 0,
       "hold": 0.5,
@@ -140,7 +198,7 @@
       "effect": "92",
       "base": [
         "35/4",
-        "1/50.1"
+        "102/1"
       ],
       "runSec": 20,
       "returnFadeSec": 2,
@@ -221,16 +279,32 @@
   },
   "removeTriggers": {
     "rosstalk": [
-      "macro on STUDIO_A-VALK"
+      "macro on STUDIO_A-VALK",
+      "macro on STUDIO_A-INTERVIEW"
     ]
   },
   "simulationLook": "night",
   "questions": [
-    "Green screen and interview: the show patches the chroma set (group 67) and the INTD sets (group 75) inside universes 2 and 3 with the anchor desk, while KGOLX has them as their own spaces on universes 5 and 6. Keep them inside Studio, or repatch them onto their own universes?",
-    "Weekend: macros 75, 76 and 78 run list 140, which holds only talent and set channels, over whatever is up. Which daypart should the weekend looks sit on?",
-    "Universe 1: every full base look runs all 511 house dimmers. Should Off leave the house dimmers alone?",
-    "Valkyries: there is no Valkyries cue or effect in the show, so that look and its switcher macro are out until you name one.",
-    "Work lights: the ASCII export carries no show control or real time clock events, so the weekly on and off times aren't in it. They need reading off the console (Setup, Show Control) or from you."
+    "Valkyries: there is no Valkyries cue or effect in the show, so that look and its switcher macro are out until you name one."
   ],
-  "name": "Studio"
+  "name": "Studio",
+  "ltp": true,
+  "liveLists": [
+    "5",
+    "6",
+    "35",
+    "101",
+    "102",
+    "103",
+    "104",
+    "132",
+    "133",
+    "140",
+    "226",
+    "230"
+  ],
+  "sections": {
+    "dayparts": "TALENT",
+    "specials": "SCENIC"
+  }
 }

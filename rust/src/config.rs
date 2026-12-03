@@ -72,6 +72,11 @@ pub struct SpaceCfg {
     pub specials: Option<Vec<String>>,
     pub presets: Option<Vec<String>>,
     pub hits: Option<Vec<String>>,
+    /// Latest takes precedence: each look holds only the addresses it names and stacks on what is up.
+    #[serde(default)]
+    pub ltp: bool,
+    #[serde(default)]
+    pub sections: Option<Value>,
     /// May hold notes ("_about"); only objects with steps are chases.
     #[serde(default)]
     pub chases: IndexMap<String, Value>,
@@ -81,6 +86,8 @@ pub struct SpaceCfg {
 pub struct GroupCfg {
     pub u: Option<Value>,
     pub ch: Value,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -98,6 +105,13 @@ pub struct LookDef {
     // a chase step's timing
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<f64>,
+    // layered (ltp) spaces: which layer, whether it clears the stack, and looks fired after it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub then: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

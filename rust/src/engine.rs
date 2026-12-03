@@ -119,6 +119,10 @@ pub struct Space {
     pub last_activity: f64,
     pub shutoff_warned: bool,
     pub chase: Option<Chase>,
+    /// a look being edited, shown live in place of the look
+    pub preview: Option<LookDef>,
+    /// ltp spaces: looks in the order fired
+    pub stack: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -222,7 +226,7 @@ impl Engine {
             trims: cfg.trims.as_ref().map(|t| t.keys().map(|k| (k.clone(), 0.0)).collect()).unwrap_or_default(),
             cct: cfg.cct.as_ref().map(|c| c.default),
             sensor: cfg.sensor.as_ref().map(|sc| Sensor { floor: sc.floor.unwrap_or(0.0), ceiling: sc.ceiling.unwrap_or(100.0), ..Default::default() }),
-            last_activity: now, shutoff_warned: false, chase: None,
+            last_activity: now, shutoff_warned: false, chase: None, preview: None, stack: vec![],
             cfg,
         };
         let mut looks = IndexMap::new();
@@ -356,17 +360,39 @@ impl Engine {
         if let Some(c) = &s.chase {
             // A chase step sits on top of the look that was up before: groups the step names are replaced,
             // everything else (talent light, for instance) stays as the look had it.
-            let base = c.prev_look.as_deref().filter(|l| *l != "auto").and_then(|l| self.look_def(id, l));
-            let mut out = self.render(s, base, true);
+            let mut out = if s.cfg.ltp { self.render_stack(s) } else {
+                let base = c.prev_look.as_deref().filter(|l| *l != "auto").and_then(|l| self.look_def(id, l));
+                self.render(s, base, true)
+            };
             if let Some(step) = s.chases.get(&c.name).and_then(|d| d.steps.get(c.step)) { self.apply_def(s, step, &mut out, true, false); }
             return out;
         }
+        if let Some(p) = &s.preview { return self.render(s, Some(p), true); }
+        if s.cfg.ltp { return self.render_stack(s); }
         if let Some(sen) = &s.sensor { if sen.auto { if let Some(l) = sen.level { return self.render_level(s, l); } } }
         let def = s.look.as_deref().and_then(|l| self.look_def(id, l));
         if let (Some(sen), Some(d)) = (&s.sensor, def) {
             if let Some(level) = d.level { if sen.trim != 0.0 { return self.render_level(s, clamp(level + sen.trim, 0.0, 100.0)); } }
         }
         self.render(s, def, true)
+    }
+    /// Latest takes precedence, as an Eos fader stack: each look writes only the addresses it names.
+    fn render_stack(&self, s: &Space) -> Frames {
+        let mut out = self.render(s, None, true);
+        for n in &s.stack { if let Some(d) = self.look_def(&s.id, n) { self.apply_def(s, d, &mut out, true, true); } }
+        out
+    }
+    fn push_stack(&mut self, id: &str, name: &str) {
+        let Some(def) = self.look_def(id, name).cloned() else { return };
+        let s = self.space_mut(id);
+        if def.base == Some(true) || name == "off" { s.stack.clear(); }
+        s.stack.retain(|n| n != name);
+        s.stack.push(name.into());
+        if s.stack.len() > 8 { s.stack.remove(0); }
+    }
+    fn stack_label(&self, s: &Space) -> Value {
+        let l: Vec<String> = s.stack.iter().map(|n| self.look_def(&s.id, n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone())).collect();
+        if l.is_empty() { Value::Null } else { json!(l.join(" + ")) }
     }
     fn retarget(&mut self, id: &str, fade_sec: Option<f64>) {
         let tgt = self.compute_target(id);
@@ -403,15 +429,20 @@ impl Engine {
         let def = self.look_def(id, look).cloned().ok_or_else(|| format!("Unknown look \"{}\" for {}", look, name))?;
         if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
             self.log("refused", json!({"space": id, "look": look, "source": o.source, "by": o.by, "reason": "on-air lockout"}));
-            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Fire from the control room, or confirm the override.", name)}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Locked.", name)}));
         }
         let stopped = {
             let s = self.space_mut(id);
             let stopped = s.chase.take().map(|c| c.name);
+            s.preview = None;
             s.look = Some(look.into());
             if let Some(sen) = s.sensor.as_mut() { sen.auto = false; }
             stopped
         };
+        if self.spaces[id].cfg.ltp {
+            self.push_stack(id, look);
+            for n in def.then.clone().unwrap_or_default() { self.push_stack(id, &n); }
+        }
         self.touch_space(id);
         self.retarget(id, Some(fade.or(def.fade).unwrap_or(self.ctl.default_fade_sec.unwrap_or(3.0))));
         if let Some(ch) = stopped {
@@ -517,11 +548,11 @@ impl Engine {
         let def = match self.chase_def(id, name) { Some(d) if !d.steps.is_empty() => d.clone(), _ => return Err(format!("Unknown chase \"{}\" for {}", name, sname)) };
         if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
             self.log("refused", json!({"space": id, "chase": name, "source": o.source, "by": o.by, "reason": "on-air lockout"}));
-            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Fire from the control room, or confirm the override.", sname)}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Locked.", sname)}));
         }
         if self.spaces[id].panic {
             self.log("refused", json!({"space": id, "chase": name, "source": o.source, "by": o.by, "reason": "work light on"}));
-            return Ok(json!({"ok": false, "refused": "work light", "message": format!("{} has the work light on. Release it first.", sname)}));
+            return Ok(json!({"ok": false, "refused": "work light", "message": format!("{} PANIC active. Release first.", sname)}));
         }
         let now = self.now();
         let do_loop = looped.unwrap_or(def.looped);
@@ -530,6 +561,7 @@ impl Engine {
             let s = self.space_mut(id);
             // a hit fired over a hit still returns to the look underneath
             let prev = match &s.chase { Some(c) => c.prev_look.clone(), None => s.look.clone() };
+            s.preview = None;
             s.chase = Some(Chase { name: name.into(), step: 0, step_at: now, started_at: now, ends_at: if do_loop { None } else { Some(now + run * 1000.0) },
                 looped: do_loop, prev_look: prev.clone(), source: o.source.clone(), by: o.by.clone() });
             if let Some(sen) = s.sensor.as_mut() { sen.auto = false; }
@@ -548,7 +580,7 @@ impl Engine {
         let Some(c) = self.spaces[id].chase.clone() else { return Ok(json!({"ok": true, "running": false})) };
         if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
             self.log("refused", json!({"space": id, "chase": c.name, "action": "stop", "source": o.source, "by": o.by, "reason": "on-air lockout"}));
-            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Stop it from the control room, or confirm the override.", sname)}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Locked.", sname)}));
         }
         let rf = self.chase_def(id, &c.name).and_then(|d| d.return_fade_sec).unwrap_or(2.0);
         { let s = self.space_mut(id); s.chase = None; s.look = c.prev_look.clone(); }
@@ -597,7 +629,7 @@ impl Engine {
         let s = self.space(id)?;
         if s.sensor.is_none() { return Err(format!("{} has no light sensor", s.cfg.name)); }
         if m.auto.is_some() && s.on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
-            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air.", s.cfg.name)}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Locked.", s.cfg.name)}));
         }
         {
             let s = self.space_mut(id);
@@ -642,6 +674,9 @@ impl Engine {
             groups: def.groups.clone(),
             channels: def.channels.clone(),
             hold: None,
+            layer: def.layer.clone().or(prev.as_ref().and_then(|p| p.layer.clone())),
+            base: def.base.or(prev.as_ref().and_then(|p| p.base)),
+            then: def.then.clone().or(prev.as_ref().and_then(|p| p.then.clone())),
         };
         let rec = self.looks.get_mut(id).unwrap().entry(name.to_string()).or_insert(LookRec { current: 0, versions: vec![] });
         let v = rec.versions.last().map(|x| x.v).unwrap_or(0) + 1;
@@ -650,7 +685,7 @@ impl Engine {
         self.update_looks_tag();
         self.looks_dirty = true;
         self.log("save", json!({"space": id, "look": name, "version": v, "by": by, "note": note}));
-        if self.spaces[id].look.as_deref() == Some(name) { self.retarget(id, Some(1.0)); }
+        if self.spaces[id].look.as_deref() == Some(name) || self.spaces[id].stack.iter().any(|n| n == name) { self.retarget(id, Some(1.0)); }
         Ok(json!({"ok": true, "version": v}))
     }
     /// Save what the space is putting out right now as a look (channel levels)
@@ -682,6 +717,42 @@ impl Engine {
         let rec = self.looks.get(id).and_then(|l| l.get(name)).ok_or_else(|| format!("Unknown look {}", name))?;
         let old = rec.versions.iter().find(|v| v.v as f64 == version).cloned().ok_or_else(|| format!("No version {} of {}", version, name))?;
         self.save_look(id, name, &old.def, by, &format!("Rollback to v{}", old.v))
+    }
+    /// Delete a recorded look. Looks from the station file stay; edit them instead.
+    pub fn delete_look(&mut self, id: &str, name: &str, by: &str) -> R {
+        let s = self.space(id)?;
+        let rec = self.looks.get(id).and_then(|l| l.get(name)).ok_or_else(|| format!("Unknown look {}", name))?;
+        let versions = rec.versions.len();
+        if s.cfg.looks.contains_key(name) { return Err(format!("{}: station file look. Cannot delete.", name)); }
+        if s.look.as_deref() == Some(name) || s.chase.as_ref().and_then(|c| c.prev_look.as_deref()) == Some(name) || s.stack.iter().any(|n| n == name) {
+            return Err(format!("{}: live. Fire another look first.", name));
+        }
+        let on_panel = [&s.cfg.dayparts, &s.cfg.specials, &s.cfg.presets].iter().any(|l| l.as_ref().map(|v| v.iter().any(|n| n == name)).unwrap_or(false));
+        if on_panel { return Err(format!("{}: on panel. Cannot delete.", name)); }
+        self.looks.get_mut(id).unwrap().shift_remove(name);
+        self.update_looks_tag();
+        self.looks_dirty = true;
+        self.log("delete", json!({"space": id, "look": name, "versions": versions, "by": by}));
+        self.changed = true;
+        Ok(json!({"ok": true, "deleted": name}))
+    }
+    /// Show a look being edited live, in place of the look. None ends the preview.
+    pub fn set_preview(&mut self, id: &str, def: Option<&LookDef>, o: &Opts, fade: Option<f64>) -> R {
+        let name = self.space(id)?.cfg.name.clone();
+        if def.is_some() && self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
+            self.log("refused", json!({"space": id, "preview": true, "source": o.source, "by": o.by, "reason": "on-air lockout"}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} ON AIR. Preview refused.", name)}));
+        }
+        let was = self.spaces[id].preview.is_some();
+        {
+            let s = self.space_mut(id);
+            s.preview = def.map(|d| LookDef { groups: d.groups.clone(), channels: d.channels.clone(), ..Default::default() });
+            if def.is_some() { if let Some(c) = s.chase.take() { s.look = c.prev_look; } }
+        }
+        self.touch_space(id);
+        self.retarget(id, Some(fade.unwrap_or(0.3)));
+        if was != def.is_some() { self.log("preview", json!({"space": id, "on": def.is_some(), "by": o.by})); }
+        Ok(json!({"ok": true, "preview": def.is_some()}))
     }
     pub fn history(&self, id: &str, name: &str) -> Option<Value> {
         let rec = self.looks.get(id)?.get(name)?;
@@ -766,6 +837,7 @@ impl Engine {
                 "trims": s.trims.iter().map(|(k, v)| (k.clone(), num(*v))).collect::<Map<_, _>>(),
                 "cct": s.cct.map(num), "sensor": s.sensor.as_ref().map(|x| serde_json::to_value(x).unwrap()),
                 "idleMs": num(now - s.last_activity), "shutoffWarned": s.shutoff_warned,
+                "preview": s.preview.as_ref().map(|p| serde_json::to_value(p).unwrap()), "stack": s.stack,
                 "fadeRemainingMs": num(remain), "cur": sparse(&s.cur), "target": sparse(&s.target),
                 "chase": s.chase.as_ref().map(|c| json!({
                     "name": c.name, "step": c.step, "stepElapsedMs": num(now - c.step_at), "runElapsedMs": num(now - c.started_at),
@@ -812,6 +884,9 @@ impl Engine {
             s.last_activity = now - x.get("idleMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
             s.shutoff_warned = x.get("shutoffWarned").and_then(|v| v.as_bool()).unwrap_or(false);
             s.chase = chase;
+            s.preview = x.get("preview").filter(|v| v.is_object()).and_then(|v| serde_json::from_value::<LookDef>(v.clone()).ok());
+            let stack: Vec<String> = x.get("stack").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_str().map(String::from)).collect()).unwrap_or_default();
+            s.stack = stack.into_iter().filter(|n| self.looks.get(id).map(|l| l.contains_key(n)).unwrap_or(false)).collect();
             let fill = |dst: &mut Frames, src: Option<&Value>, universes: &[u16]| {
                 for u in universes {
                     let a = dst.get_mut(u).unwrap();
@@ -881,10 +956,13 @@ impl Engine {
             let chase_label = |n: &str| s.chases.get(n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.to_string());
             let look_label = if let Some(c) = &s.chase { json!(format!("Hit: {}", chase_label(&c.name))) }
                 else if s.look.as_deref() == Some("auto") { json!("Auto (sensor)") }
+                else if s.cfg.ltp { self.stack_label(s) }
                 else { def.and_then(|d| d.label.clone()).map(Value::from).unwrap_or(Value::Null) };
             json!({
                 "id": s.id, "name": s.cfg.name, "kind": s.cfg.kind, "look": s.look, "groups": s.groups.keys().collect::<Vec<_>>(), "lookLabel": look_label,
-                "onAir": s.on_air, "panic": s.panic, "linkedTo": s.linked_to,
+                "onAir": s.on_air, "panic": s.panic, "linkedTo": s.linked_to, "preview": s.preview.is_some(),
+                "groupLabels": s.cfg.groups.iter().filter_map(|(g, d)| d.label.clone().map(|l| (g.clone(), json!(l)))).collect::<Map<_, _>>(),
+                "stack": if s.cfg.ltp { json!(s.stack) } else { Value::Null }, "sections": s.cfg.sections,
                 "fading": s.fading, "fadeProgress": num(if s.fading && s.fade_ms > 0.0 { round1(((now - s.fade_start) / s.fade_ms).min(1.0)) } else { 1.0 }),
                 "trims": s.cfg.trims.as_ref().map(|t| t.iter().map(|(g, label)| (g.clone(), json!({"label": label, "value": num(s.trims[g])}))).collect::<Map<_, _>>()),
                 "cct": s.cfg.cct.as_ref().map(|c| json!({"kelvin": s.cct.map(num), "min": num(c.min), "max": num(c.max)})),
@@ -900,7 +978,8 @@ impl Engine {
                     "remainingSec": c.ends_at.map(|e| num(js_round(((e - now) / 1000.0).max(0.0)))), "returnTo": c.prev_look})),
                 "looks": self.looks[&s.id].iter().map(|(name, rec)| json!({"name": name,
                     "label": self.look_def(&s.id, name).and_then(|d| d.label.clone()).unwrap_or_else(|| name.clone()),
-                    "version": rec.current, "versions": rec.versions.len()})).collect::<Vec<_>>(),
+                    "layer": self.look_def(&s.id, name).and_then(|d| d.layer.clone()),
+                    "version": rec.current, "versions": rec.versions.len(), "recorded": !s.cfg.looks.contains_key(name)})).collect::<Vec<_>>(),
             })
         }).collect();
         json!({"controller": self.ctl.name, "station": {"id": self.station.0, "name": self.station.1}, "panel": self.panel,

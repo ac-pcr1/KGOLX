@@ -121,13 +121,13 @@ export function parseShow(text) {
         show.palettes[palKind[r.key]][r.args[0]] = pal;
         break;
       }
-      case 'Group': { // presets ("USITT ASCII groups")
+      case 'Group': case 'Sub': { // presets ("USITT ASCII groups") and submasters: same shape
         const pr = { label: textOf(r), levels: {}, values: {} };
         for (const l of r.lines) {
           if (l.key === 'Chan') chanLine(l.rest, pr.levels);
           if (l.key === '$$Param') { const [c, v] = paramLine(l.rest); pr.values[c] = { ...pr.values[c], ...v }; }
         }
-        show.presets[r.args[0]] = pr;
+        (r.key === 'Sub' ? (show.subs ||= {}) : show.presets)[r.args[0]] = pr;
         break;
       }
       case '$Group': {
@@ -310,7 +310,15 @@ export function makeRenderer(show) {
     return m;
   }
 
-  return { cue, state, findCue, toDmx, trackedValues, resolve, addressMap, warnings: () => [...warn] };
+  // A submaster at full: its levels, and its values resolved.
+  function sub(n) {
+    const sb = show.subs?.[n];
+    if (!sb) throw new Error(`No sub ${n}`);
+    const values = {};
+    for (const [c, vals] of Object.entries(sb.values)) for (const [p, raw] of Object.entries(vals)) { const v = resolve(raw, Number(c), Number(p)); if (v != null) (values[c] ||= {})[p] = v; }
+    return { label: sb.label, levels: { ...sb.levels }, values, owned: new Set([...Object.keys(sb.levels), ...Object.keys(sb.values)].map(Number)) };
+  }
+  return { cue, state, findCue, toDmx, trackedValues, resolve, addressMap, owned, sub, warnings: () => [...warn] };
 }
 
 // DMX map -> look "channels" (percent, one decimal, which round-trips to the same DMX value).
@@ -397,10 +405,32 @@ export function buildSpace(show, map, prevSpace = {}) {
     looks[name] = { label: m.label || cue.label || name, fade, channels: toChannels(dmx), eos: at };
     report.looks.push({ name, cue: at, eosLabel: cues.map(c => c.label || '(none)').join(' + '), label: looks[name].label, count: Object.keys(looks[name].channels).length, why: m.why || '', ask: m.ask || '' });
   };
+  // A layer look: only the addresses its Eos list (or sub) holds, zeros included, so it stacks on what
+  // is already up the way Eos does (latest takes precedence).
+  const extra = (m, levels) => { for (const [c, pct] of Object.entries(m.chans || {})) levels[c] = Math.round(pct * 2.55); };
+  const fromLayer = (name, m) => {
+    let levels, values, only, eosLabel, up, at;
+    if (m.sub != null) {
+      const sb = R.sub(String(m.sub));
+      ({ levels, values } = sb); only = sb.owned; eosLabel = sb.label; at = `sub ${m.sub}`;
+    } else {
+      const [l, n] = String(m.cue).split('/');
+      const c = R.findCue(l, n);
+      levels = { ...c.levels }; values = R.trackedValues(l, n); only = R.owned(l, n); eosLabel = c.label; up = c.up; at = `${l}/${n}`;
+    }
+    extra(m, levels);
+    for (const c of Object.keys(m.chans || {})) only.add(Number(c));
+    const fade = m.fade ?? (up != null ? up : 3);
+    const look = { label: m.label || eosLabel || name, fade, layer: m.layer, ...(m.base ? { base: true } : {}), ...(m.then ? { then: m.then } : {}), channels: toChannels(R.toDmx(levels, values, { only }), { keepZero: true }), eos: at + (m.chans ? ` + ${Object.entries(m.chans).map(([c, p]) => `chan ${c}@${p}`).join(', ')}` : '') };
+    looks[name] = look;
+    report.looks.push({ name, cue: look.eos, eosLabel: eosLabel || '(none)', label: look.label, count: Object.keys(look.channels).length, why: m.why || '', ask: m.ask || '' });
+  };
   for (const [name, m] of Object.entries(map.looks || {})) {
-    if (m.cue) fromCue(name, m);
-    else if (m.groups) looks[name] = { label: m.label || name, fade: m.fade ?? 3, groups: m.groups };
+    if (m.layer && (m.cue || m.sub != null)) fromLayer(name, m);
+    else if (m.cue) fromCue(name, m);
+    else if (m.groups) looks[name] = { label: m.label || name, fade: m.fade ?? 3, ...(m.base ? { base: true } : {}), ...(m.layer ? { layer: m.layer } : {}), groups: m.groups };
   }
+  for (const [name, lk] of Object.entries(looks)) for (const t of lk.then || []) if (!looks[t]) report.notes.push(`Look ${name}: "then" names ${t}, which isn't a look`);
 
   // Hits (chases) from effects.
   const chases = {};
@@ -411,7 +441,10 @@ export function buildSpace(show, map, prevSpace = {}) {
 
   // Cues that are labelled but not mapped, and cues whose label doesn't say which look they are.
   const mapped = new Set(Object.values(map.looks || {}).filter(m => m.cue).flatMap(m => ids(m.cue)));
+  const live = map.liveLists ? new Set(map.liveLists.map(String)) : null;
+  const unused = [];
   for (const list of Object.values(show.lists)) {
+    if (live && !live.has(String(list.id))) { unused.push(list.id); continue; }
     let unlabelled = 0;
     for (const cue of list.cues) {
       const id = `${list.id}/${cue.num}`;
@@ -422,13 +455,29 @@ export function buildSpace(show, map, prevSpace = {}) {
     }
     if (unlabelled) report.skipped.push(`List ${list.id} "${list.label}": ${unlabelled} cue${unlabelled > 1 ? 's' : ''} with no label (not imported)`);
   }
+  if (unused.length) report.skipped.push(`${unused.length} cue lists not used by the operator macros, not imported: ${unused.join(', ')}`);
+
+  // Fixtures and their profiles, so Edit Levels and the sACN view can name every address.
+  const fixtureTypes = {}, fixtures = [], noProfile = [];
+  for (const fix of Object.values(show.patch).sort((a, b) => a.chan - b.chan)) {
+    if (!fix.addr) continue;
+    const pers = show.personalities[fix.pers];
+    if (!pers) { noProfile.push(fix.chan); continue; }
+    fixtureTypes[fix.pers] ||= { model: pers.model || `Type ${fix.pers}`, ...(pers.manuf ? { manuf: pers.manuf } : {}), footprint: pers.footprint, params: pers.chans.map(pc => [show.params[pc.param]?.name || `P${pc.param}`, pc.off, pc.size, show.params[pc.param]?.cat ?? 0, ...(pc.lsb ? [pc.lsb] : [])]) };
+    fixtures.push([fix.chan, fix.pers, universeOf(fix.addr), slotOf(fix.addr), ...(fix.label ? [fix.label] : [])]);
+  }
+  if (noProfile.length) report.notes.push(`${noProfile.length} patched channels have no fixture profile in the export and were left out: ${noProfile.slice(0, 30).join(', ')}${noProfile.length > 30 ? ' …' : ''}`);
+  report.fixtures = { types: Object.keys(fixtureTypes).length, fixtures: fixtures.length, multiParam: fixtures.filter(f => fixtureTypes[f[1]].params.length > 1).length, noProfile: noProfile.length };
 
   const space = {
     ...prevSpace,
+    fixtureTypes, fixtures,
     ...(map.name ? { name: map.name } : {}),
     universes,
     groups,
     ...(cct ? { cct } : {}),
+    ...(map.ltp ? { ltp: true } : {}),
+    ...(map.sections ? { sections: map.sections } : {}),
     dayparts: (map.dayparts || []).filter(n => looks[n]),
     specials: (map.specials || []).filter(n => looks[n]),
     hits: Object.keys(chases),

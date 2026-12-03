@@ -1,0 +1,156 @@
+{
+  "_about": "DRAFT, UNCONFIRMED. Fluotec fixtures for the green screen (Chroma) room, which never had proper Eos profiles. Fluotec publishes no GDTF files and no per-channel chart for the CineLight C200Q; GDTF requested from Fluotec by the station (AC, Dec 3). The StudioLED layouts come from Fluotec's StudioLED 650 HP manual, assumed to match the 450 HP. Check every layout on a fixture (menu > DMX mode, step a channel, watch the output) before patching. Room intent (AC, Dec 3): tunable white by default; colour units used as washes switchable to full-colour effects; cyc units set for the best key.",
+  "status": "unconfirmed",
+  "models": {
+    "StudioLED 450 HP": {
+      "kind": "bicolor",
+      "confirmedByAC": "believed (Dec 3)",
+      "types": [
+        "fluotec_studioled_2ch",
+        "fluotec_studioled_1ch",
+        "fluotec_studioled_std"
+      ]
+    },
+    "CineLight C200Q": {
+      "kind": "full colour (quad RGBWW panel)",
+      "confirmedByAC": "yes, a couple (Dec 3)",
+      "types": [
+        "fluotec_c200q_2ch",
+        "fluotec_c200q_ext"
+      ]
+    }
+  },
+  "sources": [
+    "https://www.adorama.com/col/productManuals/FLG6LED209.pdf (Fluotec StudioLED 650 HP manual, covers G6LED203/206/209: modes 2CH default = ch1 dimmer, ch2 CCT; UNO = 1 address; STDw = one channel per colour, second colour on the next address; CCT 2700-6200K; 8-bit)",
+    "https://fluotec.net/cinelight-c200q/ (C200Q: '2 or 19 DMX channels'; HSI, XY, filters, virtual gel library; CCT 2700-6500K, extended 2700-10000K; LumenRadio)",
+    "https://fluotec.net/wp-content/uploads/2024/04/cl-200q-cutsheet.pdf (C200Q cutsheet: 'DMX 2 or 17 channels'; +/- green; no channel chart)",
+    "https://www.slideshare.net/slideshow/cinelight-color-interchangeable-diffusion-dmx-led-panels/251022274 (CineLight Color brochure: 19 DMX channels; menus CCT, RGBWW, HSI, XY, Filters, Effects; no chart)",
+    "https://fluotec.net/wp-content/uploads/2024/04/cl-400-cutsheet.pdf and cl-100-cutsheet.pdf (sent by AC Dec 3: 'DMX 2 or 17 channels', no chart)"
+  ],
+  "types": {
+    "fluotec_studioled_2ch": {
+      "model": "Fluotec StudioLED HP Tunable, 2CH mode (factory default)",
+      "footprint": 2,
+      "params": [
+        [
+          "Intensity",
+          1,
+          1,
+          1
+        ],
+        [
+          "Color_Temperature",
+          2,
+          1,
+          3
+        ]
+      ],
+      "cct": {
+        "min": 2700,
+        "max": 6200,
+        "curve": "linear 0-255 assumed; manual chart not machine-readable"
+      },
+      "source": "StudioLED 650 HP manual"
+    },
+    "fluotec_studioled_1ch": {
+      "model": "Fluotec StudioLED HP Tunable, UNO mode (intensity only, CCT from the fixture menu)",
+      "footprint": 1,
+      "params": [
+        [
+          "Intensity",
+          1,
+          1,
+          1
+        ]
+      ],
+      "source": "StudioLED 650 HP manual"
+    },
+    "fluotec_studioled_std": {
+      "model": "Fluotec StudioLED HP Tunable, STDw mode (separate warm and cool)",
+      "footprint": 2,
+      "params": [
+        [
+          "Warm_White",
+          1,
+          1,
+          3
+        ],
+        [
+          "Cool_White",
+          2,
+          1,
+          3
+        ]
+      ],
+      "virtualIntensity": true,
+      "_note": "Order of warm and cool not stated in the manual. Check on a fixture.",
+      "source": "StudioLED 650 HP manual"
+    },
+    "fluotec_c200q_2ch": {
+      "model": "Fluotec CineLight C200Q, 2-channel mode (white only)",
+      "footprint": 2,
+      "params": [
+        [
+          "Intensity",
+          1,
+          1,
+          1
+        ],
+        [
+          "Color_Temperature",
+          2,
+          1,
+          3
+        ]
+      ],
+      "cct": {
+        "min": 2700,
+        "max": 6500,
+        "extendedMax": 10000
+      },
+      "_note": "Channel order assumed (Fluotec's usual dimmer then CCT). No colour or effects in this mode."
+    },
+    "fluotec_c200q_ext": {
+      "model": "Fluotec CineLight C200Q, extended mode (full colour)",
+      "footprint": null,
+      "footprintCandidates": [
+        17,
+        19
+      ],
+      "params": null,
+      "patchable": false,
+      "functions": [
+        "Intensity",
+        "CCT",
+        "Green/magenta",
+        "Red",
+        "Green",
+        "Blue",
+        "Warm white",
+        "Cool white",
+        "Hue",
+        "Saturation",
+        "x",
+        "y",
+        "Gel",
+        "Effect",
+        "Effect speed"
+      ],
+      "_note": "Three CineLight cutsheets (100, 200Q, 400) say 17 channels; the C200Q product page says 19. 17 is the likelier count. Channel order unknown: not patchable until Fluotec's GDTF, the printed chart or a photo of the fixture's DMX menu arrives."
+    }
+  },
+  "roomPlan": {
+    "_about": "Green screen room looks once the patch and modes are known. Levels editable on Edit Levels.",
+    "groups": {
+      "cyc": "C200Q units on the backing",
+      "wash": "colour units used as washes",
+      "key": "StudioLED key/fill"
+    },
+    "looks": {
+      "white": "everything at 5600K, CCT mode. Default.",
+      "key": "cyc even at full; colour cyc units matched to the screen green if in extended mode, else 5600K white",
+      "wash_color": "wash group in colour (needs extended mode); rest stays white"
+    },
+    "modeAdvice": "Units that must do colour (washes, cyc) need the extended mode; 2-channel mode is white only. StudioLEDs: 2CH."
+  }
+}

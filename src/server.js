@@ -161,6 +161,10 @@ function hello() {
     universes: allUniverses,
   };
 }
+function spacePatch(id) {
+  const S = engine.space(id);
+  return { id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {} };
+}
 let levelSeq = 0;
 function levelsMsg(full, withUniverses) {
   const lv = engine.groupLevels();
@@ -223,7 +227,10 @@ route('GET', '/api/state', () => ({ ...engine.state(), node: nodeName, peer: pee
 route('GET', '/api/levels', (q) => levelsMsg(true, q.get('universes') === '1'));
 route('GET', '/api/health', () => fullHealth());
 route('GET', '/api/log', (q) => recent.slice(-Math.min(500, +(q.get('n') || 200))));
-route('GET', '/api/config', () => hello());
+route('GET', '/api/config', () => ({ ...hello(), triggers: config.triggers || {}, controllerCfg: { ...ctl, redundancy: undefined }, spaces: config.spaces.map(s => ({ id: s.id, name: s.name, priority: s.priority ?? 150, idleShutoffMin: s.idleShutoffMin || 0, universes: [...engine.space(s.id).universes], looks: Object.keys(s.looks || {}).length })) }));
+route('GET', '/api/looks/:space/:look', (q, p) => engine.lookDef(p.space, p.look) || { error: 'not found' });
+// Groups and fixture profiles of a space, for Edit Levels and the sACN view.
+route('GET', '/api/spaces/:id/patch', (q, p) => spacePatch(p.id));
 route('GET', '/api/looks/:space/:look/history', (q, p) => engine.history(p.space, p.look) || { error: 'not found' });
 
 // Every change goes through submit(): run here if this copy leads, otherwise passed to the leader.
@@ -250,6 +257,8 @@ route('POST', '/api/spaces/:id/looks/:look/capture', (q, p, b) => {
   const frames = receiver.snapshot(engine.space(p.id).universes);
   return submit({ op: 'capture', space: p.id, look: p.look, label: b.label, by: by(b), frames: Object.fromEntries(Object.entries(frames).map(([u, f]) => [u, encodeB64(f)])) });
 });
+route('POST', '/api/spaces/:id/looks/:look/delete', (q, p, b) => submit({ op: 'deleteLook', space: p.id, look: p.look, by: by(b) }));
+route('POST', '/api/spaces/:id/preview', (q, p, b) => submit({ op: 'preview', space: p.id, def: b.def || null, override: !!b.override, source: 'panel', by: by(b) }));
 route('POST', '/api/spaces/:id/looks/:look/rollback', (q, p, b) => submit({ op: 'rollback', space: p.id, look: p.look, version: b.version, by: by(b) }));
 route('POST', '/api/spaces/:id/chase', (q, p, b) => submit({ op: 'chase', space: p.id, chase: b.chase, loop: b.loop, override: !!b.override, source: panelSrc(b), by: by(b) }));
 route('POST', '/api/spaces/:id/chase/stop', (q, p, b) => submit({ op: 'stopChase', space: p.id, override: !!b.override, source: panelSrc(b), by: by(b) }));

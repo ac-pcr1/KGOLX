@@ -53,6 +53,14 @@ pub fn exec(engine: &mut Engine, triggers: &Value, cmd: &Value) -> R {
             }
             engine.capture_look(space, st(cmd, "look"), &frames, cmd.get("label").and_then(|v| v.as_str()), &o.by, None)
         }
+        "deleteLook" => engine.delete_look(space, st(cmd, "look"), &o.by),
+        "preview" => {
+            let def = match cmd.get("def").filter(|v| v.is_object()) {
+                Some(v) => Some(serde_json::from_value::<LookDef>(v.clone()).map_err(|e| format!("Bad look: {}", e))?),
+                None => None,
+            };
+            engine.set_preview(space, def.as_ref(), &o, cmd.get("fade").and_then(|v| v.as_f64()))
+        }
         "rollback" => engine.rollback(space, st(cmd, "look"), to_num(cmd.get("version").unwrap_or(&Value::Null)), &o.by),
         "chase" => engine.fire_chase(space, st(cmd, "chase"), &o, opt_bool(cmd, "loop")),
         "stopChase" => engine.stop_chase(space, &o, "stopped"),
