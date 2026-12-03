@@ -2,7 +2,7 @@
 // The Studio control page is the main page (it goes into the control rooms), with a view switch:
 // TILES (default), RUNDOWN, STREAM DECK, all over the same live state; each panel remembers its view.
 // Operators see Studio, B Studios and Log. Edit, Patch, Groups, Palettes, sACN and Setup are for the programmer:
-// they are not on the operator nav at all, open only from /setup with the programmer key (the controller checks
+// they are not on the operator nav at all, open only from /setup with the shared programmer PIN (the controller checks
 // the key on every Setup and look-editing call, not just the screens). A view file sets LX.designs.<id> = (root, lx) => {...}.
 // Talks to the controller over HTTP + WebSocket, or to window.LX_BACKEND in the demo build.
 (() => {
@@ -46,7 +46,8 @@
   })();
   const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
   const session = { get(k) { try { return sessionStorage.getItem(k); } catch { return null; } }, set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch {} } };
-  // Programmer mode: entered only from /setup (or a page built for it); the key lives for this browser tab only.
+  // Programmer mode: entered only from /setup (or a page built for it) with the shared PIN; the session the
+  // controller gives back lives for this browser tab only and ends after a while without Setup work, or on LOCK.
   const progEntry = document.body?.dataset.mode === 'programmer' || /\/setup\/?$/.test(location.pathname) || location.hash === '#setup';
 
   // ---------- state ----------
@@ -114,8 +115,9 @@
   const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['log', 'LOG']];
   const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
   const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'sacn', 'setup']);
-  lx.lockProgrammer = (msg) => {
+  lx.lockProgrammer = (msg, { tellServer = false } = {}) => {
     if (backend.demo) return;
+    if (tellServer && lx.prog.key) backend.call('POST', '/api/setup/lock', {}).catch(() => {});
     if (lx.page === 'edit') pages.edit.leave?.();
     lx.prog.ok = false; lx.prog.key = null; session.set('lx2.prog', null); built = false;
     if (msg) lx.toast(String(msg).toUpperCase(), true);
@@ -130,14 +132,14 @@
         h('span', { class: 'brand' }, title),
         h('span', { class: 'stn' }, lx.state?.station?.name || ''),
         h('nav', { id: 'nav' }, nav.map(([id, l]) => h('button', { 'data-p': id, onclick: () => go(id) }, l)),
-          lx.prog.ok && !backend.demo ? h('button', { class: 'lock', title: 'Leave programmer mode on this tab', onclick: () => lx.lockProgrammer() }, 'LOCK') : null),
+          lx.prog.ok && !backend.demo ? h('button', { class: 'lock', title: 'Leave programmer mode on this tab', onclick: () => lx.lockProgrammer(null, { tellServer: true }) }, 'LOCK') : null),
         h('div', { id: 'stat' }),
         lx.prog.ok ? h('span', { id: 'prog', title: 'Programmer mode: Setup screens open on this tab' }, 'PROGRAMMER') : null,
         backend.demo ? h('span', { id: 'demo' }, 'DEMO') : null),
       h('div', { id: 'page' }));
     built = true;
   }
-  // Check a saved programmer key once on load (a /setup tab that was already unlocked).
+  // Check a saved programmer session once on load (a /setup tab that was already unlocked).
   if (lx.prog.entry && lx.prog.key && !backend.demo) backend.call('GET', '/api/setup/whoami').then(r => { lx.prog.ok = !!r?.programmer; if (!lx.prog.ok) session.set('lx2.prog', null); built = false; schedule(); });
   function go(id) { if (lx.page === 'edit' && id !== 'edit') pages.edit.leave?.(); lx.page = id; store.set('lx2.page', id); const r = $('#page'); if (r) { delete r.dataset.u; delete r.dataset.p; delete r.dataset.v; } render(true); }
   lx.go = go;
@@ -812,7 +814,7 @@
     const trig = cfg.triggers || {};
     root.replaceChildren(h('div', { class: 'pad grid2' },
       h('div', { class: 'panel' },
-        h('div', { class: 'hd' }, 'STATION'),
+        h('div', { class: 'hd' }, 'STATION', backend.demo ? null : h('span', { class: 'r' }, h('button', { onclick: () => lx.changePin() }, 'CHANGE PIN'))),
         h('div', { class: 'kv' },
           h('span', {}, 'CONTROLLER'), h('b', {}, lx.state.controller || '—'),
           h('span', {}, 'STATION'), h('b', {}, `${lx.state.station?.name || ''} (${lx.state.station?.id || ''})`),
@@ -832,24 +834,61 @@
             h('tr', {}, h('td', {}, k), h('td', { class: 'dim' }, typeof v === 'string' ? v : JSON.stringify(v)))))))))));
   });
 
-  // ---------- UNLOCK (programmer key, /setup only) ----------
+  // ---------- UNLOCK (shared programmer PIN, /setup only) ----------
+  // Running the show needs no sign-in. Setup unlocks with one PIN the programmers share, typed here on the
+  // keypad (or a keyboard). The first time, there is no PIN yet: this page asks for one to be set.
+  let who = null;
   lx.addPage('unlock', 'SETUP', (root) => {
-    if (root.dataset.v === 'u') return;
+    if (!who) { who = {}; backend.call('GET', '/api/setup/whoami').then(r => { who = r || { pinSet: true }; root.dataset.v = ''; schedule(); }).catch(() => { who = { pinSet: true }; schedule(); }); }
+    if (root.dataset.v === 'u' || who.pinSet == null && !who.ok) return;
     root.dataset.v = 'u';
-    const k = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'programmer key', style: { width: '260px' } });
+    const first = who.pinSet === false;
+    const k = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', placeholder: first ? 'new PIN' : 'PIN', style: { width: '100%', fontSize: '20px', textAlign: 'center', letterSpacing: '.3em' } });
+    const k2 = first ? h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', placeholder: 'same PIN again', style: { width: '100%', fontSize: '20px', textAlign: 'center', letterSpacing: '.3em' } }) : null;
+    let focus = k;
+    k.onfocus = () => (focus = k); if (k2) k2.onfocus = () => (focus = k2);
     const msg = h('div', { class: 'mut', style: { fontSize: '11px', minHeight: '14px' } }, '');
-    const tryKey = async () => {
-      lx.prog.key = k.value; const r = await backend.call('GET', '/api/setup/whoami').catch(() => null);
-      if (r?.programmer) { lx.prog.ok = true; session.set('lx2.prog', k.value); built = false; go(document.body?.dataset.start || 'patch'); }
-      else { lx.prog.key = null; msg.textContent = r?.enabled === false ? 'SETUP IS OFF ON THIS CONTROLLER (NO PROGRAMMER KEY SET)' : 'WRONG KEY'; }
+    const done = r => { lx.prog.key = r.session; lx.prog.ok = true; session.set('lx2.prog', r.session); who = null; built = false; go(document.body?.dataset.start || 'patch'); };
+    const submit = async () => {
+      msg.textContent = '';
+      if (first) {
+        if (k.value !== k2.value) { msg.textContent = 'THE TWO PINS DIFFER'; return; }
+        const r = await backend.call('POST', '/api/setup/pin', { pin: k.value }).catch(() => null);
+        if (r?.ok && r.session) return done(r);
+        msg.textContent = (r?.message || 'COULD NOT SET THE PIN').toUpperCase();
+      } else {
+        const r = await backend.call('POST', '/api/setup/unlock', { pin: k.value }).catch(() => null);
+        if (r?.ok && r.session) return done(r);
+        if (r?.pinSet === false) { who = null; root.dataset.v = ''; return schedule(); }
+        msg.textContent = (r?.message || 'NO ANSWER FROM THE CONTROLLER').toUpperCase(); k.value = ''; focus = k;
+      }
     };
-    k.onkeydown = e => { if (e.key === 'Enter') tryKey(); };
-    root.replaceChildren(h('div', { class: 'pad', style: { maxWidth: '420px' } }, h('div', { class: 'panel form' },
-      h('div', { class: 'hd' }, 'PROGRAMMER SETUP'),
-      h('div', { class: 'dim', style: { fontSize: '12px' } }, 'Patch, groups, palettes, look editing and config. Operators use the Studio page.'),
-      k, h('button', { class: 'on', onclick: tryKey }, 'UNLOCK'), msg)));
+    for (const i of [k, k2]) if (i) i.onkeydown = e => { if (e.key === 'Enter') submit(); };
+    const key = (label, fn, cls = '') => h('button', { class: cls, onclick: () => { fn(); focus.focus(); } }, label);
+    const pad = h('div', { class: 'keypad' },
+      ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map(d => key(d, () => (focus.value += d))),
+      key('CLR', () => (focus.value = ''), 'dim'), key('0', () => (focus.value += '0')), key('⌫', () => (focus.value = focus.value.slice(0, -1)), 'dim'));
+    root.replaceChildren(h('div', { class: 'pad', style: { maxWidth: '340px' } }, h('div', { class: 'panel form' },
+      h('div', { class: 'hd' }, first ? 'SET THE PROGRAMMER PIN' : 'PROGRAMMER SETUP'),
+      h('div', { class: 'dim', style: { fontSize: '12px' } }, first
+        ? 'No PIN yet. Pick one the programmers will share: 4 to 12 characters. It unlocks patch, groups, palettes, look editing and config on both controllers. Running the show never needs it.'
+        : `Patch, groups, palettes, look editing and config. Locks after ${who.timeoutMin || 30} minutes without Setup work, or on LOCK.`),
+      k, k2, pad, h('button', { class: 'on', onclick: submit }, first ? 'SET PIN AND UNLOCK' : 'UNLOCK'), msg)));
     setTimeout(() => k.focus(), 0);
   });
+  // Change the PIN (CONFIG page): the current PIN, then the new one twice.
+  lx.changePin = () => {
+    const ins = ['current PIN', 'new PIN', 'new PIN again'].map(p => h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', placeholder: p, style: { width: '100%' } }));
+    const msg = h('div', { class: 'mut', style: { fontSize: '11px', minHeight: '14px', marginTop: '6px' } }, '');
+    const d = h('dialog', {}, h('div', { class: 'm form' }, h('div', { class: 'hd' }, 'CHANGE THE PROGRAMMER PIN'), ins, msg),
+      h('menu', {}, h('button', { onclick: () => d.close() }, 'CANCEL'), h('button', { class: 'on', onclick: async () => {
+        if (ins[1].value !== ins[2].value) { msg.textContent = 'THE NEW PINS DIFFER'; return; }
+        const r = await backend.call('POST', '/api/setup/pin', { current: ins[0].value, pin: ins[1].value }).catch(() => null);
+        if (r?.ok) { d.close(); lx.toast('PROGRAMMER PIN CHANGED'); } else msg.textContent = (r?.message || 'NO ANSWER').toUpperCase();
+      } }, 'CHANGE PIN')));
+    d.onclose = () => d.remove();
+    document.body.append(d); d.showModal(); ins[0].focus();
+  };
 
   // ---------- LOG ----------
   lx.addPage('log', 'LOG', (root) => {

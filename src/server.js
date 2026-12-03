@@ -50,12 +50,31 @@ const nodeName = String(args.node || 'A').toUpperCase().slice(0, 1);
 const peerUrl = typeof args.peer === 'string' ? args.peer.replace(/\/$/, '') : null;
 if (args.backup) { console.error('--backup is gone: run two copies with --node=A --peer=http://B:8080 and --node=B --peer=http://A:8080'); process.exit(2); }
 const token = args.token || process.env.LX_TOKEN || null;
-// Programmer access: Setup (patch, groups, palettes, config) and look editing need this key, sent as the
-// x-lx-programmer header. With no key set, those screens and their API are off.
-const progToken = typeof args['programmer-token'] === 'string' ? args['programmer-token'] : process.env.LX_PROGRAMMER_TOKEN || null;
-const sha = v => crypto.createHash('sha256').update(String(v)).digest();
-const isProgrammer = req => !!progToken && crypto.timingSafeEqual(sha(req.headers['x-lx-programmer'] || ''), sha(progToken));
-const badKeys = new Map(); // addr -> [times]: five wrong keys in a minute locks that address out for a minute
+// Programmer access. Running the show needs no sign-in: Studio, B Studios, Log, the panels, Companion and the
+// PCR triggers are open to the control room. Setup (patch, groups, palettes, config) and editing looks unlock
+// with one shared programmer PIN, typed on the Setup page (/setup). The first time Setup opens it asks for a
+// PIN to be set; after that the PIN is kept hashed with the rig (rig.json) and goes to the peer copy. Unlocking
+// gives that tab a session (the x-lx-programmer header) that ends after --programmer-timeout minutes without a
+// Setup request (default 30) or when LOCK is pressed. --programmer-pin=1234 sets a PIN at start if none is set;
+// --clear-programmer-pin forgets it (start the leader with it once), so Setup asks for a new one.
+const PIN_ITER = 100000;
+const progTimeoutMs = Math.max(1, Number(args['programmer-timeout'] || ctl.programmerTimeoutMin || 30)) * 60000;
+const pinHash = (pin, salt, iter) => crypto.pbkdf2Sync(String(pin), salt, iter, 20, 'sha1').toString('hex');
+const pinRecord = pin => { const salt = crypto.randomBytes(16).toString('hex'); return { salt, hash: pinHash(pin, salt, PIN_ITER), iter: PIN_ITER }; };
+const pinOk = pin => { const a = engine.programmerAccess(); if (!a || typeof pin !== 'string') return false; return crypto.timingSafeEqual(Buffer.from(pinHash(pin, a.salt, a.iter), 'hex'), Buffer.from(a.hash, 'hex')); };
+const pinShape = pin => typeof pin === 'string' && /^[^\s]{4,12}$/.test(pin);
+const sessions = new Map(); // programmer session -> expiry time (this copy only: after a failover, unlock again)
+const newSession = () => { const t = crypto.randomBytes(24).toString('hex'); sessions.set(t, Date.now() + progTimeoutMs); return t; };
+// touch: a Setup request keeps the session alive; a panel's ordinary polling does not.
+const isProgrammer = (req, touch = false) => {
+  const t = req.headers['x-lx-programmer'], exp = t && sessions.get(t);
+  if (!exp) return false;
+  if (exp < Date.now()) { sessions.delete(t); return false; }
+  if (touch) sessions.set(t, Date.now() + progTimeoutMs);
+  return true;
+};
+const badPins = new Map(); // addr -> [times]: five wrong PINs in a minute locks that address out for a minute
+const pinTries = addr => { const now = Date.now(), t = (badPins.get(addr) || []).filter(x => now - x < 60000); badPins.set(addr, t); return t; };
 const sim = !!args.sim;
 const bindHost = args.host || '0.0.0.0';
 
@@ -141,6 +160,11 @@ if (peerUrl) {
   setInterval(() => peer.evaluate(), 100);
 }
 const submit = cmd => peer.submit(cmd);
+if (args['clear-programmer-pin'] && engine.programmerAccess()) engine.setProgrammerPin(null, { by: 'startup' });
+else if (typeof args['programmer-pin'] === 'string' && !engine.programmerAccess()) {
+  if (!pinShape(args['programmer-pin'])) { console.error('--programmer-pin must be 4 to 12 characters with no spaces'); process.exit(2); }
+  engine.setProgrammerPin(pinRecord(args['programmer-pin']), { by: 'startup' });
+}
 // save the live state so a copy that restarts alone comes back with its last look
 let lastPersist = '';
 setInterval(() => {
@@ -263,7 +287,7 @@ function fullHealth() {
 
 const routes = [];
 const route = (method, pattern, fn, opts = {}) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...opts });
-// Programmer-only routes: refused here, on the server, without the programmer key.
+// Programmer-only routes: refused here, on the server, unless Setup was unlocked with the programmer PIN.
 const prog = (method, pattern, fn) => route(method, pattern, fn, { programmer: true });
 
 route('GET', '/api/state', () => ({ ...engine.state(), node: nodeName, peer: peer.status() }));
@@ -277,15 +301,44 @@ route('GET', '/api/spaces/:id/patch', (q, p) => spacePatch(p.id));
 route('GET', '/api/looks/:space/:look/history', (q, p) => engine.history(p.space, p.look) || { error: 'not found' });
 
 // ---------- Setup (programmer only): patch, groups, palettes ----------
-route('GET', '/api/setup/whoami', (q, p, b, req) => ({ ok: true, programmer: isProgrammer(req), enabled: !!progToken }));
+route('GET', '/api/setup/whoami', (q, p, b, req) => ({ ok: true, programmer: isProgrammer(req), enabled: true, pinSet: !!engine.programmerAccess(), timeoutMin: progTimeoutMs / 60000 }));
+// Unlock Setup with the shared PIN: the answer carries this tab's session.
+route('POST', '/api/setup/unlock', (q, p, b, req) => {
+  const addr = req.socket.remoteAddress || '?', tries = pinTries(addr);
+  if (!engine.programmerAccess()) return { ok: false, pinSet: false, message: 'No programmer PIN yet: set one first' };
+  if (tries.length >= 5) return { __status: 429, ok: false, message: 'Too many wrong PINs. Wait a minute.' };
+  if (!pinOk(b.pin)) { tries.push(Date.now()); engine.log('refused', { message: `Wrong programmer PIN from ${addr}`, by: 'setup' }); return { __status: 403, ok: false, programmer: false, message: 'Wrong PIN' }; }
+  badPins.delete(addr);
+  engine.log('setup', { by: 'Programmer', message: `Setup unlocked from ${addr}` });
+  return { ok: true, programmer: true, session: newSession(), timeoutMin: progTimeoutMs / 60000 };
+});
+route('POST', '/api/setup/lock', (q, p, b, req) => {
+  const t = req.headers['x-lx-programmer'];
+  if (t && sessions.delete(t)) engine.log('setup', { by: 'Programmer', message: 'Setup locked' });
+  return { ok: true };
+});
+// Set the PIN (first time, from anyone at /setup) or change it (unlocked, with the current PIN).
+route('POST', '/api/setup/pin', async (q, p, b, req) => {
+  const had = !!engine.programmerAccess(), addr = req.socket.remoteAddress || '?';
+  if (had) {
+    if (!isProgrammer(req, true)) return { __status: 403, ok: false, programmer: false, message: 'Unlock Setup first' };
+    const tries = pinTries(addr);
+    if (tries.length >= 5) return { __status: 429, ok: false, message: 'Too many wrong PINs. Wait a minute.' };
+    if (!pinOk(b.current)) { tries.push(Date.now()); return { ok: false, message: 'The current PIN is wrong' }; }
+  }
+  if (!pinShape(b.pin)) return { ok: false, message: 'A PIN is 4 to 12 characters, no spaces' };
+  const r = await submit({ op: 'programmerPin', access: pinRecord(b.pin), source: 'panel', by: 'Programmer' });
+  if (r && r.ok === false) return r;
+  return { ok: true, message: had ? 'PIN changed' : 'PIN set', ...(had ? {} : { programmer: true, session: newSession(), timeoutMin: progTimeoutMs / 60000 }) };
+});
 prog('GET', '/api/setup/:id/rig', (q, p) => engine.rigState(p.id));
 // What an edit would affect, without making it: the confirm dialogs ask this first.
 prog('POST', '/api/setup/:id/check/:action', (q, p, b) => engine.editRig(p.id, p.action, { ...(b.args || {}), check: true }));
-prog('POST', '/api/setup/:id/reset', (q, p, b) => submit({ op: 'rig', space: p.id, action: 'reset', args: {}, override: !!b.override, source: 'panel', by: by(b, 'programmer') }));
+prog('POST', '/api/setup/:id/reset', (q, p, b) => submit({ op: 'rig', space: p.id, action: 'reset', args: {}, override: !!b.override, source: 'panel', by: 'Programmer' }));
 prog('POST', '/api/setup/:id/:action', (q, p, b) => {
   if (!['addFixture', 'editFixture', 'deleteFixture', 'createGroup', 'editGroup', 'deleteGroup', 'assign', 'unassign', 'savePalette', 'deletePalette'].includes(p.action)) throw new Error(`Unknown setup action ${p.action}`);
   const { override, by: _b, ...a } = b.args || b;
-  return submit({ op: 'rig', space: p.id, action: p.action, args: a, override: !!b.override, source: 'panel', by: by(b, 'programmer') });
+  return submit({ op: 'rig', space: p.id, action: p.action, args: a, override: !!b.override, source: 'panel', by: 'Programmer' });
 });
 
 // Every change goes through submit(): run here if this copy leads, otherwise passed to the leader.
@@ -388,15 +441,14 @@ const server = http.createServer(async (req, res) => {
         const m = url.pathname.match(r.re);
         if (!m) continue;
         if (r.programmer && !programmer) {
-          if (!progToken) return send(res, 403, { ok: false, programmer: false, message: 'Setup is off on this controller. Start it with --programmer-token (or LX_PROGRAMMER_TOKEN) to turn it on.' });
-          const addr = req.socket.remoteAddress || '?', now = Date.now();
-          const tries = (badKeys.get(addr) || []).filter(t => now - t < 60000);
-          if (tries.length >= 5) return send(res, 429, { ok: false, programmer: false, message: 'Too many wrong programmer keys. Wait a minute.' });
-          if (req.headers['x-lx-programmer']) { tries.push(now); badKeys.set(addr, tries); engine.log('refused', { message: `Wrong programmer key from ${addr}`, by: 'setup' }); }
-          return send(res, 403, { ok: false, programmer: false, message: 'Programmer key required' });
+          const pinSet = !!engine.programmerAccess();
+          return send(res, 403, { ok: false, programmer: false, pinSet, message: pinSet ? 'Setup is locked: enter the programmer PIN on the Setup page' : 'Set a programmer PIN on the Setup page first' });
         }
+        if (r.programmer) isProgrammer(req, true); // a Setup request keeps the session alive
         const body = req.method === 'POST' ? await readBody(req) : {};
+        if (r.programmer && body && typeof body === 'object') body.by = 'Programmer'; // Setup and look edits log as the programmer
         const out = await r.fn(url.searchParams, m.groups || {}, body, req);
+        if (out && out.__status) { const { __status, ...rest } = out; return send(res, __status, rest); }
         if (out && out.__text != null) return send(res, 200, out.__text, 'text/plain; charset=utf-8');
         return send(res, out && out.ok === false && out.refused ? 409 : 200, out);
       }

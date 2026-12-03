@@ -224,3 +224,28 @@ table.t td.act button{padding:3px 8px;font-size:11px}
 dialog .m ul{margin:8px 0 0 18px;padding:0;font:12px var(--mono);max-height:240px;overflow:auto}
 
 .pals button.na { opacity: .35; }
+
+/* Patch grid: 512 addresses of one universe, 32 to a row like a console's patch-by-address view */
+.setup.patch{grid-template-columns:minmax(0,1fr) minmax(300px,360px)}
+.pgrid{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:1px;background:var(--bg);font:9px/1 var(--mono);user-select:none}
+.pgrid .cell{height:22px;display:flex;align-items:center;padding-left:2px;overflow:hidden;white-space:nowrap;cursor:pointer;color:var(--mut);background:var(--p2);position:relative}
+.pgrid .cell.free:hover{background:var(--p3);color:var(--tx)}
+.pgrid .cell.occ{color:var(--tx);font-weight:600;border-top:1px solid rgba(255,255,255,.12);border-bottom:1px solid rgba(0,0,0,.4)}
+.pgrid .cell.occ.first{border-left:2px solid rgba(255,255,255,.55)}
+.pgrid .cell.occ.last{border-right:1px solid rgba(0,0,0,.6)}
+.pgrid .cell.occ.sel{outline:1px solid var(--sel);outline-offset:-1px;z-index:1}
+.pgrid .cell.oth{color:var(--dim);background:repeating-linear-gradient(45deg,var(--p2) 0 4px,var(--p3) 4px 8px);cursor:not-allowed}
+.pgrid .cell.ghost.fit{background:rgba(47,210,122,.28);color:var(--live);box-shadow:inset 0 0 0 1px var(--live)}
+.pgrid .cell.ghost.bad{background:rgba(255,59,48,.35);color:#fff;box-shadow:inset 0 0 0 1px var(--air)}
+.pgrid .cell.gfirst{font-weight:700}
+.gaps{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-top:8px;font:11px var(--mono)}
+.gaps button{padding:3px 7px;font:11px var(--mono)} .gaps button small{color:var(--dim)}
+.gaps button.na{opacity:.35}
+.fitmsg{font:600 11px/1.4 var(--mono);padding:6px 8px;border-radius:4px;border:1px solid}
+.fitmsg.ok{color:var(--live);border-color:var(--live);background:rgba(47,210,122,.08)}
+.fitmsg.bad{color:var(--air);border-color:var(--air);background:rgba(255,59,48,.08)}
+.addrs{display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:6px;max-height:180px;overflow:auto}
+.form label.chk{display:flex;gap:6px;align-items:center;color:var(--tx)}
+@media (max-width:1100px){.setup.patch{grid-template-columns:1fr}}
+.keypad{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.keypad button{padding:14px 0;font:600 18px var(--mono)}

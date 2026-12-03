@@ -52,9 +52,10 @@ pub struct Server {
     looks_file: PathBuf,
     rig_file: PathBuf,
     state_file: PathBuf,
-    /// programmer key: Setup and look editing need it (x-lx-programmer); None = those are off
-    prog_token: Option<String>,
-    bad_keys: Mutex<HashMap<String, Vec<f64>>>,
+    /// Programmer sessions (x-lx-programmer) from unlocking Setup with the shared PIN: token -> expiry.
+    sessions: Mutex<HashMap<String, f64>>,
+    prog_timeout_ms: f64,
+    bad_pins: Mutex<HashMap<String, Vec<f64>>>,
     dials: Mutex<HashMap<String, usize>>,
 }
 
@@ -135,7 +136,11 @@ pub fn run(argv: Vec<String>) -> i32 {
         return 2;
     }
     let token = arg("token").or_else(|| std::env::var("LX_TOKEN").ok()).filter(|t| !t.is_empty());
-    let prog_token = arg("programmer-token").or_else(|| std::env::var("LX_PROGRAMMER_TOKEN").ok()).filter(|t| !t.is_empty());
+    // Programmer access: Setup and look editing unlock with one shared PIN, set on the Setup page the first time
+    // (or with --programmer-pin when none is set). --clear-programmer-pin forgets it. Running the show needs none.
+    let prog_timeout_ms = arg("programmer-timeout").and_then(|t| t.parse::<f64>().ok()).unwrap_or(30.0).max(1.0) * 60000.0;
+    let seed_pin = arg("programmer-pin").filter(|p| p != "true");
+    if let Some(p) = &seed_pin { if !crate::access::pin_shape(p) { eprintln!("--programmer-pin must be 4 to 12 characters with no spaces"); return 2; } }
     let sim = flag("sim");
     let bind_host = arg("host").unwrap_or_else(|| "0.0.0.0".into());
 
@@ -148,6 +153,8 @@ pub fn run(argv: Vec<String>) -> i32 {
     };
     for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
     if let Some(r) = fs::read_to_string(&rig_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) { engine.load_rig(&r); }
+    if flag("clear-programmer-pin") && engine.programmer_access().is_some() { let _ = engine.set_programmer_pin(None, "startup"); }
+    else if let Some(p) = &seed_pin { if engine.programmer_access().is_none() { let _ = engine.set_programmer_pin(Some(&crate::access::pin_record(p)), "startup"); } }
     let settings = Settings::from(&ctl.redundancy);
     let peer = Peer::new(&node, &mut engine, raw.get("triggers").cloned().unwrap_or(json!({})), peer_url.is_none(), settings.clone(), persisted);
     let universes: Vec<u16> = engine.spaces.values().flat_map(|s| s.universes.clone()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -171,7 +178,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
         hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
-        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, prog_token, bad_keys: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
+        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, sessions: Mutex::new(HashMap::new()), prog_timeout_ms, bad_pins: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
     });
 
     // ---------- inputs ----------
@@ -594,28 +601,22 @@ impl Server {
             let prog_only = match (req.method.as_str(), seg.as_slice()) {
                 ("GET", ["config"]) => true,
                 ("GET", ["setup", "whoami"]) => false,
+                ("POST", ["setup", "unlock" | "lock" | "pin"]) => false,
                 (_, ["setup", ..]) => true,
                 ("POST", ["spaces", _, "preview"]) => true,
                 ("POST", ["spaces", _, "looks", _, "save" | "capture" | "delete" | "rollback"]) => true,
                 _ => false,
             };
             if prog_only && !programmer {
-                if self.prog_token.is_none() {
-                    return json_out(403, json!({"ok": false, "programmer": false, "message": "Setup is off on this controller. Start it with --programmer-token (or LX_PROGRAMMER_TOKEN) to turn it on."}));
-                }
-                let now = now_ms();
-                let mut bad = self.bad_keys.lock().unwrap_or_else(|e| e.into_inner());
-                let tries = bad.entry(req.peer.clone()).or_default();
-                tries.retain(|t| now - t < 60000.0);
-                if tries.len() >= 5 { return json_out(429, json!({"ok": false, "programmer": false, "message": "Too many wrong programmer keys. Wait a minute."})); }
-                if req.header("x-lx-programmer").is_some() {
-                    tries.push(now);
-                    drop(bad);
-                    lock(&self.core).e.log("refused", json!({"message": format!("Wrong programmer key from {}", req.peer), "by": "setup"}));
-                }
-                return json_out(403, json!({"ok": false, "programmer": false, "message": "Programmer key required"}));
+                let pin_set = lock(&self.core).e.programmer_access().is_some();
+                return json_out(403, json!({"ok": false, "programmer": false, "pinSet": pin_set,
+                    "message": if pin_set { "Setup is locked: enter the programmer PIN on the Setup page" } else { "Set a programmer PIN on the Setup page first" }}));
             }
-            let body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
+            if prog_only { self.is_programmer_touch(req, true); } // a Setup request keeps the session alive
+            let mut body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
+            if prog_only && body.is_object() { body["by"] = json!("Programmer"); } // Setup and look edits log as the programmer
+            // PIN routes answer with their own status codes
+            if let ("POST", ["setup", "unlock" | "lock" | "pin"]) = (req.method.as_str(), seg.as_slice()) { return self.pin_route(seg[1], req, &body); }
             return match self.route(&req.method, &seg, req, &body) {
                 None => json_out(404, json!({"ok": false, "message": "No such API route"})),
                 Some(Ok(Reply::Text(t))) => (200, "text/plain; charset=utf-8".into(), t.into_bytes(), vec![]),
@@ -644,13 +645,77 @@ impl Server {
         }
     }
 
-    /// The programmer key, compared without stopping at the first wrong character.
-    fn is_programmer(&self, req: &Request) -> bool {
-        let (Some(t), Some(k)) = (&self.prog_token, req.header("x-lx-programmer")) else { return false };
-        let (a, b) = (t.as_bytes(), k.as_bytes());
-        let mut diff = a.len() ^ b.len();
-        for i in 0..a.len().max(b.len()) { diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&1)) as usize; }
-        diff == 0
+    /// Is this request from an unlocked Setup tab? touch: keep the session alive (Setup requests only).
+    fn is_programmer_touch(&self, req: &Request, touch: bool) -> bool {
+        let Some(t) = req.header("x-lx-programmer") else { return false };
+        let now = now_ms();
+        let mut ss = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match ss.get(t).copied() {
+            Some(exp) if exp >= now => { if touch { ss.insert(t.to_string(), now + self.prog_timeout_ms); } true }
+            Some(_) => { ss.remove(t); false }
+            None => false,
+        }
+    }
+    fn is_programmer(&self, req: &Request) -> bool { self.is_programmer_touch(req, false) }
+    fn new_session(&self) -> String {
+        let t = crate::access::random_hex(24);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(t.clone(), now_ms() + self.prog_timeout_ms);
+        t
+    }
+    /// Wrong PINs from this address in the last minute (five lock it out for a minute).
+    fn pin_tries(&self, addr: &str) -> usize {
+        let now = now_ms();
+        let mut bad = self.bad_pins.lock().unwrap_or_else(|e| e.into_inner());
+        let t = bad.entry(addr.to_string()).or_default();
+        t.retain(|x| now - x < 60000.0);
+        t.len()
+    }
+    fn wrong_pin(&self, addr: &str) { self.bad_pins.lock().unwrap_or_else(|e| e.into_inner()).entry(addr.to_string()).or_default().push(now_ms()); }
+    /// Unlock with the PIN, lock, or set/change the PIN (first time: anyone at /setup; after: unlocked, with the current PIN).
+    fn pin_route(&self, what: &str, req: &Request, b: &Value) -> (u16, String, Vec<u8>, Vec<(&'static str, String)>) {
+        let out = |code: u16, v: Value| (code, "application/json".to_string(), v.to_string().into_bytes(), vec![]);
+        let mins = self.prog_timeout_ms / 60000.0;
+        let addr = req.peer.clone();
+        let rec = lock(&self.core).e.programmer_access().cloned();
+        let pin = b["pin"].as_str().unwrap_or("");
+        match what {
+            "lock" => {
+                if let Some(t) = req.header("x-lx-programmer") {
+                    if self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(t).is_some() { lock(&self.core).e.log("setup", json!({"by": "Programmer", "message": "Setup locked"})); }
+                }
+                out(200, json!({"ok": true}))
+            }
+            "unlock" => {
+                if rec.is_none() { return out(200, json!({"ok": false, "pinSet": false, "message": "No programmer PIN yet: set one first"})); }
+                if self.pin_tries(&addr) >= 5 { return out(429, json!({"ok": false, "message": "Too many wrong PINs. Wait a minute."})); }
+                if !crate::access::pin_ok(rec.as_ref(), pin) {
+                    self.wrong_pin(&addr);
+                    lock(&self.core).e.log("refused", json!({"message": format!("Wrong programmer PIN from {}", addr), "by": "setup"}));
+                    return out(403, json!({"ok": false, "programmer": false, "message": "Wrong PIN"}));
+                }
+                self.bad_pins.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr);
+                lock(&self.core).e.log("setup", json!({"by": "Programmer", "message": format!("Setup unlocked from {}", addr)}));
+                out(200, json!({"ok": true, "programmer": true, "session": self.new_session(), "timeoutMin": mins}))
+            }
+            _ => {
+                let had = rec.is_some();
+                if had {
+                    if !self.is_programmer_touch(req, true) { return out(403, json!({"ok": false, "programmer": false, "message": "Unlock Setup first"})); }
+                    if self.pin_tries(&addr) >= 5 { return out(429, json!({"ok": false, "message": "Too many wrong PINs. Wait a minute."})); }
+                    if !crate::access::pin_ok(rec.as_ref(), b["current"].as_str().unwrap_or("")) { self.wrong_pin(&addr); return out(200, json!({"ok": false, "message": "The current PIN is wrong"})); }
+                }
+                if !crate::access::pin_shape(pin) { return out(200, json!({"ok": false, "message": "A PIN is 4 to 12 characters, no spaces"})); }
+                match self.submit(json!({"op": "programmerPin", "access": crate::access::pin_record(pin), "source": "panel", "by": "Programmer"})) {
+                    Ok(r) if r["ok"] == false => out(200, r),
+                    Ok(_) => {
+                        let mut v = json!({"ok": true, "message": if had { "PIN changed" } else { "PIN set" }});
+                        if !had { v["programmer"] = json!(true); v["session"] = json!(self.new_session()); v["timeoutMin"] = json!(mins); }
+                        out(200, v)
+                    }
+                    Err(e) => out(400, json!({"ok": false, "message": e})),
+                }
+            }
+        }
     }
     /// What the Setup screens read: this build plays the patch and palettes but can't edit them yet.
     fn setup_rig(&self, c: &Core, id: &str) -> Option<Value> {
@@ -662,7 +727,16 @@ impl Server {
             let cfg = sp.cfg.groups.get(g);
             (g.clone(), json!({"u": d.u, "ch": crate::util::spec_of(&d.ch), "label": cfg.and_then(|x| x.label.clone()), "fixtures": fx, "looks": [], "locked": "Patch editing is in the Node build"}))
         }).collect();
-        Some(json!({"space": id, "name": sp.cfg.name, "edited": c.e.rig_state.contains_key(id), "editedAt": src.get("at"), "editedBy": src.get("by"),
+        // Other spaces' fixtures, so the patch grid can grey the addresses they use on a shared universe.
+        let others: Vec<Value> = c.e.spaces.iter().filter(|(k, _)| k.as_str() != id).flat_map(|(k, o)| {
+            let r = c.e.rig_state.get(k).cloned().or_else(|| c.e.station_rig.get(k).cloned()).unwrap_or(json!({}));
+            let types = r.get("fixtureTypes").cloned().unwrap_or(json!({}));
+            r.get("fixtures").and_then(|f| f.as_array()).cloned().unwrap_or_default().into_iter().map(move |f| {
+                let n = types.get(f[1].as_str().unwrap_or("")).and_then(|t| t.get("footprint")).and_then(|v| v.as_u64()).unwrap_or(1).max(1);
+                json!({"space": o.cfg.name, "ch": f[0], "u": f[2], "addr": f[3], "n": n, "label": f.get(4).cloned().unwrap_or(json!(""))})
+            }).collect::<Vec<_>>()
+        }).collect();
+        Some(json!({"space": id, "name": sp.cfg.name, "others": others, "edited": c.e.rig_state.contains_key(id), "editedAt": src.get("at"), "editedBy": src.get("by"),
             "fixtures": src.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": src.get("fixtureTypes").cloned().unwrap_or(json!({})),
             "groups": groups, "palettes": src.get("palettes").cloned().unwrap_or(json!({})), "paletteKinds": ["ip", "cp", "pr"],
             "profiles": src.get("fixtureTypes").cloned().unwrap_or(json!({})), "looks": looks, "readOnly": true}))
@@ -721,7 +795,7 @@ impl Server {
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
 
             // Setup (programmer). This build reads the patch, groups and palettes; editing them is in the Node build.
-            ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": self.prog_token.is_some()})),
+            ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": true, "pinSet": lock(&self.core).e.programmer_access().is_some(), "timeoutMin": self.prog_timeout_ms / 60000.0})),
             ("GET", ["setup", id, "rig"]) => { let c = lock(&self.core); match self.setup_rig(&c, id) { Some(r) => ok(r), None => return Some(Err(format!("Unknown space: {}", id))) } }
             ("POST", ["setup", _, ..]) => ok(json!({"ok": false, "message": "Patch, group and palette editing runs on the Node build of the controller. This Rust build plays them but can't edit them yet."})),
 

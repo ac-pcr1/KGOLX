@@ -11,7 +11,7 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    /// the caller's address, for counting wrong programmer keys
+    /// the caller's address, for counting wrong programmer PINs
     pub peer: String,
 }
 

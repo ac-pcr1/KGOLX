@@ -33,6 +33,7 @@ export function execCommand(engine, triggers, cmd, ctx = {}) {
     case 'preview': return engine.setPreview(cmd.space, cmd.def || null, { ...o, fade: cmd.fade });
     case 'deleteLook': return engine.deleteLook(cmd.space, cmd.look, { by: o.by });
     case 'rollback': return engine.rollback(cmd.space, cmd.look, cmd.version, { by: o.by });
+    case 'programmerPin': return engine.setProgrammerPin(cmd.access || null, { by: o.by });
     case 'rig': return engine.editRig(cmd.space, cmd.action, cmd.args || {}, { by: o.by, override: o.override });
     case 'chase': return engine.fireChase(cmd.space, cmd.chase, { ...o, loop: cmd.loop });
     case 'rundown': return engine.setRundown(cmd.rows ?? null, o);

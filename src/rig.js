@@ -170,7 +170,7 @@ export function editRig(rig, action, a = {}, opts = {}) {
 
   switch (action) {
     case 'addFixture': {
-      const ch = Number(a.channel), u = Number(a.universe), addr = Number(a.address), count = Math.max(1, Math.min(100, Number(a.count) || 1));
+      const ch = Number(a.channel), u = Number(a.universe), addr = Number(a.address ?? a.addresses?.[0]), count = Math.max(1, Math.min(100, Number(a.count) || (Array.isArray(a.addresses) ? a.addresses.length : 1)));
       if (!Number.isInteger(ch) || ch < 1 || ch > 99999) throw new Error('Channel is 1 to 99999');
       const t = typeOf(String(a.type));
       if (!t) throw new Error('Pick a profile (mode)');
@@ -180,7 +180,10 @@ export function editRig(rig, action, a = {}, opts = {}) {
         for (let i = 0; i < count; i++) {
           const c = ch + i;
           if (fx.some(f => f[0] === c)) throw new Error(`Channel ${c} is already patched (${label(fx.find(f => f[0] === c))})`);
-          const f = [c, String(a.type), u, addr + i * step, ...(a.label ? [count > 1 ? `${String(a.label).slice(0, 54)} ${i + 1}` : String(a.label).slice(0, 60)] : [])];
+          // addresses: one start address per fixture (picked on the grid, or flowed into the gaps); else addr, addr+step...
+          const at = Array.isArray(a.addresses) ? Number(a.addresses[i]) : addr + i * step;
+          if (!Number.isInteger(at) || at < 1 || at > 512) throw new Error(`Address for channel ${c} must be 1 to 512`);
+          const f = [c, String(a.type), u, at, ...(a.label ? [count > 1 ? `${String(a.label).slice(0, 54)} ${i + 1}` : String(a.label).slice(0, 60)] : [])];
           checkPlace(f, t, null);
           made.push(f);
           fx.push(f);
@@ -189,7 +192,7 @@ export function editRig(rig, action, a = {}, opts = {}) {
       useType(String(a.type));
       fx.sort((x, y) => x[0] - y[0]);
       if (a.group) for (const f of made) editRig(rig, 'assign', { group: a.group, channels: [f[0]] }, opts);
-      return { ok: true, added: made.map(f => f[0]), message: `Patched ${made.length === 1 ? `channel ${made[0][0]}` : `channels ${made[0][0]}-${made.at(-1)[0]}`} at ${u}/${addr}${t.unconfirmed ? ' (profile UNCONFIRMED: check it on the fixture)' : ''}` };
+      return { ok: true, added: made.map(f => f[0]), message: `Patched ${made.length === 1 ? `channel ${made[0][0]}` : `channels ${made[0][0]}-${made.at(-1)[0]}`} at ${u}/${made.map(f => f[3]).join(', ')}${t.unconfirmed ? ' (profile UNCONFIRMED: check it on the fixture)' : ''}` };
     }
     case 'editFixture': {
       const f = findFx(a.channel);

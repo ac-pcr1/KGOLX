@@ -1,7 +1,7 @@
 // KGOLX panel v2: the programmer's Setup screens. PATCH (fixtures: channel, universe/address, mode, label),
 // GROUPS (saved fixture selections) and PALETTES (intensity, colour and preset values, applied to groups in
 // Edit). These pages exist only in programmer mode (see core.js); the controller refuses their API without the
-// programmer key. Every change is saved on the controller (rig.json), goes to the peer copy, and is sent to the
+// programmer PIN. Every change is saved on the controller (rig.json), goes to the peer copy, and is sent to the
 // KGO 3D link; RESET TO SHOW FILE goes back to the station file's patch.
 (() => {
   const lx = window.LX; if (!lx) return;
@@ -120,47 +120,176 @@
     }), list.length > shown.length ? h('tr', {}, h('td', { colspan: 6 }, h('button', { onclick: () => { su.showAll = true; fixtureRows(tbody); } }, `SHOW ALL ${list.length}`))) : null);
     return list.length;
   }
+  // The patch grid: every address of one universe, each fixture across its footprint, other spaces' fixtures
+  // greyed, the free gaps listed. A new fixture is placed before it is patched: FLOW fills the gaps that fit
+  // (from a start address, or 1), PICK takes a start address per fixture from the grid. The grid shows each
+  // planned fixture green where it fits and red where it doesn't, and PATCH stays off until all of them fit.
+  const hue = id => { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+  function occupancy(u) {
+    const occ = new Array(513).fill(null);
+    for (const f of su.rig.fixtures) if (Number(f[2]) === Number(u)) { const n = Math.max(1, prof(f[1])?.footprint || 1); for (let i = 0; i < n && f[3] + i <= 512; i++) occ[f[3] + i] = { f, i, n }; }
+    for (const o of su.rig.others || []) if (Number(o.u) === Number(u)) for (let i = 0; i < o.n && o.addr + i <= 512; i++) occ[o.addr + i] ||= { other: o, i, n: o.n };
+    return occ;
+  }
+  function gaps(occ) {
+    const out = []; let s0 = null;
+    for (let a = 1; a <= 513; a++) { const free = a <= 512 && !occ[a]; if (free && s0 == null) s0 = a; if (!free && s0 != null) { out.push([s0, a - 1]); s0 = null; } }
+    return out;
+  }
+  // Where the planned fixtures go: [{ch, start, ok, why}]. FLOW works like a console's "patch to next available":
+  // from the start address, each fixture takes the next run of free addresses it fits in, and GAP leaves that many
+  // addresses empty after each one (grandMA's offset). KEEP TOGETHER puts the whole batch in one unbroken block.
+  function plan(occ) {
+    const P = su.pp, t = prof(P.type), n = Math.max(1, t?.footprint || 1), k = Math.max(1, Math.min(100, Number(P.count) || 1));
+    const gap = Math.max(0, Math.min(511, Number(P.gap) || 0)), step = n + gap;
+    const ch0 = Number(P.channel) || 0, from = Math.max(1, Math.min(512, Number(P.from) || 1));
+    let out = [];
+    if (!t) return { n, k, list: out };
+    const freeAt = (a, len) => { if (a < 1 || a + len - 1 > 512) return false; for (let j = 0; j < len; j++) if (occ[a + j]) return false; return true; };
+    if (P.mode === 'pick') {
+      for (let i = 0; i < k; i++) out.push({ ch: ch0 + i, start: Number(P.addrs[i]) || null });
+    } else if (P.together) {
+      const need = k * n + (k - 1) * gap;
+      let start = null;
+      for (let a = from; a + need - 1 <= 512; a++) { if (freeAt(a, need)) { start = a; break; } }
+      out = Array.from({ length: k }, (_, i) => ({ ch: ch0 + i, start: start == null ? null : start + i * step, why: start == null ? `NO FREE BLOCK OF ${need} FROM ${from}` : null }));
+    } else {
+      let a = from;
+      for (let i = 0; i < k; i++) {
+        while (a + n - 1 <= 512 && !freeAt(a, n)) a++;
+        if (a + n - 1 > 512) { out.push({ ch: ch0 + i, start: null, why: 'NO ROOM LEFT ON THIS UNIVERSE' }); continue; }
+        out.push({ ch: ch0 + i, start: a }); a += step;
+      }
+    }
+    // check each against the patch and against each other
+    const taken = new Set(), chs = new Set(su.rig.fixtures.map(f => f[0]));
+    for (const x of out) {
+      if (x.start == null) { x.ok = false; x.why ||= 'PICK A START ADDRESS'; continue; }
+      if (x.start < 1 || x.start + n - 1 > 512) { x.ok = false; x.why = x.start < 1 ? 'ADDRESS MUST BE 1 TO 512' : `RUNS PAST 512 (NEEDS ${n})`; continue; }
+      let hit = null;
+      for (let j = 0; j < n; j++) { const o = occ[x.start + j]; if (o) { hit = o.f ? `CH ${o.f[0]}${o.f[4] ? ' ' + o.f[4] : ''} AT ${x.start + j}` : `${o.other.space} CH ${o.other.ch} AT ${x.start + j}`; break; } if (taken.has(x.start + j)) { hit = `ANOTHER NEW FIXTURE AT ${x.start + j}`; break; } }
+      x.ok = !hit; if (hit) x.why = `OVERLAPS ${hit.toUpperCase()}`;
+      for (let j = 0; j < n; j++) taken.add(x.start + j);
+      if (chs.has(x.ch)) { x.ok = false; x.why = `CHANNEL ${x.ch} IS ALREADY PATCHED`; }
+    }
+    return { n, k, gap, list: out };
+  }
+  function universesOf() {
+    const us = new Set(su.rig.fixtures.map(f => Number(f[2])));
+    for (const g of Object.values(su.rig.groups || {})) if (g.u) us.add(Number(g.u));
+    if (su.pu) us.add(Number(su.pu));
+    return [...us].sort((a, b) => a - b);
+  }
+  function fixturePanel(f) {
+    const t = prof(f[1]), gm = groupsOf(), n = Math.max(1, t?.footprint || 1);
+    return h('div', { class: 'panel', style: { marginBottom: '10px' } },
+      h('div', { class: 'hd' }, `CHANNEL ${f[0]}`, h('span', { class: 'r' }, h('button', { onclick: () => { su.psel = null; su.ver++; lx.render(); } }, '×'))),
+      h('div', { class: 'kv' }, h('span', {}, 'LABEL'), h('b', {}, f[4] || '—'), h('span', {}, 'MODE'), h('div', {}, t?.model || f[1], t?.unconfirmed ? h('span', { class: 'tag unc', style: { marginLeft: '6px' } }, 'UNCONFIRMED') : null),
+        h('span', {}, 'ADDRESSES'), h('div', {}, `${f[2]}/${f[3]}${n > 1 ? `-${f[3] + n - 1}` : ''} (${n})`), h('span', {}, 'GROUPS'), h('div', {}, (gm.get(f[0]) || []).join(', ') || '—')),
+      h('div', { class: 'row', style: { marginTop: '10px' } }, h('button', { onclick: () => fixtureDialog(f) }, 'EDIT'), h('button', { class: 'danger', onclick: () => deleteFixture(f) }, 'DELETE')));
+  }
   lx.addPage('patch', 'PATCH', (root) => {
     ensure();
     if (!su.rig) return wait(root);
-    if (!fresh(root, 'patch')) return;
-    const F = su.form;
-    F.universe ??= Object.values(su.rig.groups || {}).find(g => g.u)?.u || su.rig.fixtures[0]?.[2] || 1;
-    const ch = h('input', { type: 'number', min: 1, value: F.channel ?? '', oninput: e => (F.channel = e.target.value), style: { width: '100%' } });
-    const cnt = h('input', { type: 'number', min: 1, max: 100, value: F.count ?? 1, oninput: e => (F.count = e.target.value), style: { width: '100%' } });
-    const tp = h('select', { onchange: e => { F.type = e.target.value; note.replaceChildren(profileNote(F.type)); } }, profileOptions(F.type));
-    const note = h('div', {}, profileNote(F.type));
-    const un = h('input', { type: 'number', min: 1, value: F.universe, oninput: e => (F.universe = e.target.value), style: { width: '100%' } });
-    const ad = h('input', { type: 'number', min: 1, max: 512, value: F.address ?? '', oninput: e => (F.address = e.target.value), style: { width: '100%' } });
-    const lb = h('input', { value: F.label ?? '', placeholder: 'e.g. Key Cam L', oninput: e => (F.label = e.target.value) });
-    const gp = h('select', { onchange: e => (F.group = e.target.value) }, h('option', { value: '' }, '— none —'), Object.entries(su.rig.groups).map(([g, d]) => h('option', { value: g, selected: g === F.group }, d.label || g)));
+    const P = su.pp ||= { mode: 'flow', type: '', count: 1, channel: '', from: '', gap: 0, together: false, addrs: [], label: '', group: '' };
+    const us = universesOf();
+    if (!su.pu) su.pu = us[0] || 1;
+    if (!fresh(root, `patch|${su.pu}|${su.pview || 'grid'}|${su.psel}|${su.pk || 0}`)) return;
+    const occ = occupancy(su.pu), gl = gaps(occ), pl = plan(occ);
+    const byStart = new Map(); pl.list.forEach((x, i) => { if (x.start) for (let j = 0; j < pl.n; j++) byStart.set(x.start + j, { x, i, j }); });
+    const redo = () => { su.pk = (su.pk || 0) + 1; lx.render(); };
     const maxCh = Math.max(0, ...su.rig.fixtures.map(f => f[0]));
+    if (P.channel === '') P.channel = maxCh + 1;
+    const freeCount = gl.reduce((n, [a, b]) => n + b - a + 1, 0);
+
+    // ---- the grid ----
+    const cells = [];
+    for (let a = 1; a <= 512; a++) {
+      const o = occ[a], p = byStart.get(a);
+      const cls = ['cell'];
+      let txt = '', title = `${su.pu}/${a}`, style = {};
+      if (o?.f) {
+        cls.push('occ'); if (o.i === 0) cls.push('first'); if (o.i === o.n - 1) cls.push('last'); if (su.psel === o.f[0]) cls.push('sel');
+        style.background = `hsl(${hue(o.f[1])} 45% ${su.psel === o.f[0] ? 42 : 26}%)`;
+        if (o.i === 0) txt = String(o.f[0]);
+        title += ` · CH ${o.f[0]}${o.f[4] ? ' ' + o.f[4] : ''} · ${prof(o.f[1])?.model || o.f[1]} (${o.i + 1}/${o.n})`;
+      } else if (o?.other) { cls.push('oth'); if (o.i === 0) txt = String(o.other.ch); title += ` · ${o.other.space} CH ${o.other.ch}${o.other.label ? ' ' + o.other.label : ''}`; }
+      else cls.push('free');
+      if (p) { cls.push('ghost', p.x.ok ? 'fit' : 'bad'); if (p.j === 0) { cls.push('gfirst'); txt = String(p.x.ch); } title += ` · NEW CH ${p.x.ch}${p.x.ok ? '' : ': ' + p.x.why}`; }
+      if (!txt) txt = a % 8 === 1 || a === 512 ? String(a) : '';
+      cells.push(h('div', { class: cls.join(' '), title, style, 'data-a': a, onclick: () => {
+        if (o?.f) { su.psel = o.f[0]; su.ver++; lx.render(); return; }
+        if (o?.other) return lx.toast(`${o.other.space.toUpperCase()} USES ${su.pu}/${a}`, true);
+        if (!prof(P.type)) return lx.toast('PICK A MODE FIRST, THEN THE GRID SHOWS WHERE IT FITS', true);
+        if (P.mode === 'pick') { const k = Math.max(1, Number(P.count) || 1); let i = P.addrs.findIndex((x, j) => j < k && !x); if (i < 0) i = (P.next || 0) % k; P.addrs[i] = a; P.next = i + 1; }
+        else P.from = a;
+        redo();
+      } }, txt));
+    }
+    const grid = h('div', { class: 'pgrid' }, cells);
+
+    // ---- universe bar and gaps ----
+    const newU = h('input', { type: 'number', min: 1, max: 63999, placeholder: 'other', style: { width: '80px' }, onkeydown: e => { if (e.key === 'Enter' && Number(e.target.value) >= 1) { su.pu = Number(e.target.value); P.from = ''; P.addrs = []; redo(); } } });
+    const ubar = h('div', { class: 'row', style: { marginBottom: '8px', flexWrap: 'wrap' } },
+      h('div', { class: 'seg' }, h('span', { class: 'mut' }, 'UNIVERSE'), us.map(u => h('button', { class: u === Number(su.pu) ? 'sel' : '', onclick: () => { su.pu = u; P.from = ''; P.addrs = []; su.psel = null; redo(); } }, String(u)))), newU,
+      h('span', { class: 'r mut', style: { marginLeft: 'auto', font: '11px var(--mono)' } }, `${512 - freeCount} USED · ${freeCount} FREE`));
+    const need = P.mode === 'flow' && P.together ? pl.k * pl.n + (pl.k - 1) * (pl.gap || 0) : pl.n;
+    const gapRow = h('div', { class: 'gaps' }, h('span', { class: 'mut' }, 'FREE:'), gl.length ? gl.map(([a, b]) => h('button', { class: prof(P.type) && b - a + 1 < need ? 'na' : '', title: `${b - a + 1} free addresses`, onclick: () => { if (P.mode === 'pick') { P.addrs = []; P.next = 0; const k = Math.max(1, Number(P.count) || 1); for (let i = 0; i < k && a + (i + 1) * pl.n - 1 <= b; i++) P.addrs[i] = a + i * pl.n; } else P.from = a; redo(); } }, `${a}${b > a ? `-${b}` : ''}`, h('small', {}, ` ${b - a + 1}`))) : h('span', { class: 'mut' }, 'NONE'));
+
+    // ---- the add form ----
+    const tp = h('select', { onchange: e => { P.type = e.target.value; redo(); } }, profileOptions(P.type));
+    const cnt = h('input', { type: 'number', min: 1, max: 100, value: P.count, style: { width: '100%' }, onchange: e => { P.count = Math.max(1, Math.min(100, Number(e.target.value) || 1)); redo(); } });
+    const ch = h('input', { type: 'number', min: 1, value: P.channel, style: { width: '100%' }, onchange: e => { P.channel = Number(e.target.value) || ''; redo(); } });
+    const lb = h('input', { value: P.label, placeholder: 'e.g. Key Cam L', oninput: e => (P.label = e.target.value) });
+    const gp = h('select', { onchange: e => (P.group = e.target.value) }, h('option', { value: '' }, '— none —'), Object.entries(su.rig.groups).map(([g, d]) => h('option', { value: g, selected: g === P.group }, d.label || g)));
+    const modeSeg = h('div', { class: 'seg' },
+      h('button', { class: P.mode === 'flow' ? 'sel' : '', title: 'Place them in the free gaps that fit, in order', onclick: () => { P.mode = 'flow'; redo(); } }, 'FLOW INTO GAPS'),
+      h('button', { class: P.mode === 'pick' ? 'sel' : '', title: 'Pick each start address on the grid or type it', onclick: () => { P.mode = 'pick'; if (!P.addrs.some(Boolean)) { P.addrs = pl.list.map(x => x.start); } redo(); } }, 'PICK ADDRESSES'));
+    let placeBox;
+    if (P.mode === 'flow') {
+      placeBox = h('div', {},
+        h('div', { class: 'two' }, h('label', {}, 'FROM ADDRESS', h('input', { type: 'number', min: 1, max: 512, value: P.from, placeholder: '1', style: { width: '100%' }, onchange: e => { P.from = e.target.value; redo(); } })),
+          h('label', { title: 'Addresses left empty after each fixture, for spares or a later mode change' }, 'GAP AFTER EACH', h('input', { type: 'number', min: 0, max: 511, value: P.gap || 0, style: { width: '100%' }, onchange: e => { P.gap = Math.max(0, Number(e.target.value) || 0); redo(); } }))),
+        h('label', { class: 'chk' }, h('input', { type: 'checkbox', checked: P.together, onchange: e => { P.together = e.target.checked; redo(); } }), 'KEEP TOGETHER IN ONE BLOCK'),
+        h('div', { class: 'note' }, P.together ? 'The whole batch in one unbroken run of addresses, in the first free block big enough from the start address.' : 'Next available: each fixture takes the next free run it fits in, from the start address. Click the grid or a free range to move the start.'));
+    } else {
+      const k = Math.max(1, Number(P.count) || 1);
+      placeBox = h('div', {}, h('div', { class: 'addrs' }, Array.from({ length: k }, (_, i) => h('label', {}, `CH ${(Number(P.channel) || 0) + i}`,
+        h('input', { type: 'number', min: 1, max: 512, value: P.addrs[i] ?? '', placeholder: 'click grid', style: { width: '100%' }, onchange: e => { P.addrs[i] = Number(e.target.value) || null; redo(); } })))),
+        h('div', { class: 'note' }, 'Click a free address on the grid to fill the next empty one, or type them.'));
+    }
+    const okAll = prof(P.type) && pl.list.length && pl.list.every(x => x.ok);
+    const bad = pl.list.filter(x => !x.ok);
+    const status = !prof(P.type) ? h('div', { class: 'note' }, 'Pick a mode: the grid then shows where each fixture would go.')
+      : okAll ? h('div', { class: 'fitmsg ok' }, `FITS: ${pl.k} × ${pl.n} ADDRESS${pl.n > 1 ? 'ES' : ''} AT ${su.pu}/${pl.list.map(x => x.start).join(', ')}`)
+      : h('div', { class: 'fitmsg bad' }, bad.slice(0, 3).map(x => h('div', {}, `CH ${x.ch}: ${x.why}`)), bad.length > 3 ? h('div', {}, `+${bad.length - 3} MORE`) : null);
+    const form = h('div', { class: 'panel form' },
+      h('div', { class: 'hd' }, 'ADD FIXTURES'),
+      h('label', {}, 'MODE (PROFILE)', tp), profileNote(P.type),
+      h('div', { class: 'two' }, h('label', {}, 'HOW MANY', cnt), h('label', {}, 'FIRST CHANNEL', ch)),
+      h('button', { onclick: () => { P.channel = maxCh + 1; redo(); } }, `NEXT FREE CHANNEL (${maxCh + 1})`),
+      modeSeg, placeBox, status,
+      h('label', {}, 'LABEL', lb), h('label', {}, 'ADD TO GROUP', gp),
+      h('button', { class: 'on', disabled: !okAll, onclick: async () => {
+        const r = await edit('addFixture', { channel: Number(P.channel), count: pl.k, type: P.type, universe: Number(su.pu), addresses: pl.list.map(x => x.start), label: (P.label || '').trim(), group: P.group || undefined });
+        if (r && r.ok !== false && !r.refused) { su.pp = { ...P, channel: '', from: '', addrs: [], next: 0, label: '' }; redo(); }
+      } }, okAll ? `PATCH ${pl.k > 1 ? `${pl.k} FIXTURES` : 'IT'}` : 'PATCH'),
+      h('div', { class: 'note' }, 'Channel is the Eos channel number. Grey on the grid is another space using this universe.'));
+
+    // ---- list view (every universe) ----
     const tbody = h('tbody', {});
-    const flt = h('input', { placeholder: 'filter: channel, label, mode, 2/101, group', value: su.filter, style: { width: '320px' }, oninput: e => { su.filter = e.target.value; su.showAll = false; count.textContent = `${fixtureRows(tbody)}`; } });
     const count = h('span', { class: 'r' }, '');
+    const flt = h('input', { placeholder: 'filter: channel, label, mode, 2/101, group', value: su.filter, style: { width: '320px' }, oninput: e => { su.filter = e.target.value; su.showAll = false; count.textContent = `${fixtureRows(tbody)}`; } });
+    const view = su.pview || 'grid';
+    const left = view === 'grid'
+      ? h('div', { class: 'panel' }, ubar, grid, gapRow)
+      : h('div', { class: 'panel' }, h('div', { class: 'hd' }, 'FIXTURES', count), h('div', { class: 'row', style: { marginBottom: '8px' } }, flt),
+        h('div', { class: 'scroll' }, h('table', { class: 't' }, h('thead', {}, h('tr', {}, ['CH', 'LABEL', 'MODE', 'U/ADDR', 'GROUPS', ''].map(x => h('th', {}, x)))), tbody)));
+    const selF = su.psel != null && su.rig.fixtures.find(f => f[0] === su.psel);
     root.replaceChildren(h('div', { class: 'pad' },
-      spaceBar([editedTag(), resetBtn()]),
-      h('div', { class: 'setup' },
-        h('div', { class: 'panel form' },
-          h('div', { class: 'hd' }, 'ADD FIXTURE'),
-          h('div', { class: 'two' }, h('label', {}, 'CHANNEL', ch), h('label', {}, 'HOW MANY', cnt)),
-          h('button', { onclick: () => { F.channel = maxCh + 1; ch.value = F.channel; } }, `NEXT FREE CHANNEL (${maxCh + 1})`),
-          h('label', {}, 'MODE (PROFILE)', tp), note,
-          h('div', { class: 'two' }, h('label', {}, 'UNIVERSE', un), h('label', {}, 'START ADDRESS', ad)),
-          h('button', { onclick: () => { const t = prof(F.type); if (!t) return lx.toast('PICK A MODE FIRST', true); const a = nextFree(F.universe, (t.footprint || 1) * Math.max(1, Number(F.count) || 1)); if (!a) return lx.toast(`NO ROOM ON UNIVERSE ${F.universe}`, true); F.address = a; ad.value = a; } }, 'NEXT FREE ADDRESS'),
-          h('label', {}, 'LABEL', lb),
-          h('label', {}, 'ADD TO GROUP', gp),
-          h('button', { class: 'on', onclick: async () => {
-            if (!F.type) return lx.toast('PICK A MODE', true);
-            const r = await edit('addFixture', { channel: Number(F.channel), count: Number(F.count) || 1, type: F.type, universe: Number(F.universe), address: Number(F.address), label: (F.label || '').trim(), group: F.group || undefined });
-            if (r && r.ok !== false && !r.refused) { F.channel = ''; F.address = ''; F.label = ''; }
-          } }, 'PATCH'),
-          h('div', { class: 'note' }, 'Channel is the Eos channel number. A fixture can\'t overlap another one\'s addresses, in this space or any other.')),
-        h('div', { class: 'panel' },
-          h('div', { class: 'hd' }, 'FIXTURES', count),
-          h('div', { class: 'row', style: { marginBottom: '8px' } }, flt),
-          h('div', { class: 'scroll' }, h('table', { class: 't' }, h('thead', {}, h('tr', {}, ['CH', 'LABEL', 'MODE', 'U/ADDR', 'GROUPS', ''].map(x => h('th', {}, x)))), tbody))))));
-    count.textContent = `${fixtureRows(tbody)}`;
+      spaceBar([h('div', { class: 'seg' }, h('button', { class: view === 'grid' ? 'sel' : '', onclick: () => { su.pview = 'grid'; redo(); } }, 'GRID'), h('button', { class: view === 'list' ? 'sel' : '', onclick: () => { su.pview = 'list'; redo(); } }, 'LIST')), editedTag(), resetBtn()]),
+      h('div', { class: 'setup patch' }, left, h('div', {}, selF ? fixturePanel(selF) : null, form))));
+    if (view === 'list') count.textContent = `${fixtureRows(tbody)}`;
   });
 
   // ---------- GROUPS ----------

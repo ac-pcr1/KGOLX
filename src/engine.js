@@ -469,6 +469,20 @@ export class Engine {
     for (const [n, c] of Object.entries(b.chases || {})) for (const st of c.steps || []) for (const g of Object.keys(st.groups || {})) out[g] ||= `Hit "${c.label || n}" uses it. Change that in the station file first.`;
     return out;
   }
+  // The shared programmer PIN, kept hashed with the rig (rig._access) so it is saved in rig.json and goes to
+  // the peer copy with the patch. The server hashes it; the engine only stores what it is given.
+  programmerAccess() { return this.rig._access || null; }
+  setProgrammerPin(access, { by = 'Programmer' } = {}) {
+    if (access && !(/^[0-9a-f]{32}$/.test(String(access.salt)) && /^[0-9a-f]{40}$/.test(String(access.hash)) && Number(access.iter) >= 1000 && Number(access.iter) <= 1e6)) throw new Error('Bad PIN record');
+    const had = !!this.rig._access;
+    if (access) this.rig._access = { salt: access.salt, hash: access.hash, iter: Number(access.iter), at: new Date(this.now()).toISOString() };
+    else delete this.rig._access;
+    this._updateLooksTag();
+    this.persistRig(this.rig);
+    this.log('setup', { by, message: access ? (had ? 'Programmer PIN changed' : 'Programmer PIN set') : 'Programmer PIN cleared' });
+    this.onRig(null);
+    return { ok: true, message: access ? (had ? 'PIN changed' : 'PIN set') : 'PIN cleared' };
+  }
   rigState(spaceId) {
     const S = this.space(spaceId);
     const rig = this._rigOf(S), looks = this._looksNow(S.id), locked = this._lockedGroups(S);
@@ -480,6 +494,8 @@ export class Engine {
       palettes: rig.palettes, paletteKinds: PALETTE_KINDS,
       profiles: { ...Object.fromEntries(Object.entries(this.library).map(([id, t]) => [id, { ...t, library: true }])), ...rig.fixtureTypes },
       looks: Object.entries(looks).map(([n, d]) => ({ name: n, label: d?.label || n })),
+      // other spaces' fixtures, so the patch grid shows what is already taken on a shared universe
+      others: [...this.spaces.values()].filter(o => o !== S).flatMap(o => (o.cfg.fixtures || []).map(f => ({ space: o.cfg.name, ch: f[0], u: f[2], addr: f[3], n: Math.max(1, Number(o.cfg.fixtureTypes?.[f[1]]?.footprint) || 1), label: f[4] || '' }))),
     };
   }
   fixtureUsage(spaceId, ch) { const S = this.space(spaceId); return fixtureUsage(this._rigOf(S), ch, this._looksNow(S.id)); }

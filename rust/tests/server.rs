@@ -228,12 +228,18 @@ fn http_h(port: u16, method: &str, path: &str, body: Option<Value>, headers: &[(
 }
 
 #[test]
-fn setup_and_look_editing_need_the_programmer_key() {
+fn setup_and_look_editing_unlock_with_the_programmer_pin() {
     let dir = tmpdir("prog");
     let p = 18680;
-    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--programmer-token=k-test".into()]);
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--programmer-pin=2468".into()]);
     wait_up(p);
-    let key = [("x-lx-programmer", "k-test")];
+    let who = get(p, "/api/setup/whoami");
+    assert_eq!((who["programmer"].clone(), who["pinSet"].clone(), who["timeoutMin"].as_f64()), (json!(false), json!(true), Some(30.0)));
+    assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "0000"}))).0, 403);
+    let (code, body) = http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "2468"})));
+    assert_eq!(code, 200, "{}", body);
+    let sess = serde_json::from_str::<Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+    let key = [("x-lx-programmer", sess.as_str())];
     let def = json!({"def": {"groups": {"key": 50}}});
     // operators: firing works, Setup, config and look editing don't
     assert_eq!(post(p, "/api/spaces/main/fire", json!({"look": "am"}))["ok"], true);
@@ -241,7 +247,6 @@ fn setup_and_look_editing_need_the_programmer_key() {
     assert_eq!(http(p, "POST", "/api/spaces/main/looks/pt/save", Some(def.clone())).0, 403);
     assert_eq!(http(p, "POST", "/api/spaces/main/preview", Some(def.clone())).0, 403);
     assert_eq!(http(p, "GET", "/api/setup/main/rig", None).0, 403);
-    assert_eq!(get(p, "/api/setup/whoami"), json!({"ok": true, "programmer": false, "enabled": true}));
     // the visualizer's patch stays open
     assert_eq!(http(p, "GET", "/api/spaces/main/patch", None).0, 200);
     // with the key
@@ -252,25 +257,44 @@ fn setup_and_look_editing_need_the_programmer_key() {
     let rig: Value = serde_json::from_str(&http_h(p, "GET", "/api/setup/main/rig", None, &key).1).unwrap();
     assert_eq!(rig["readOnly"], true);
     assert!(rig["groups"]["key"]["u"].is_number());
+    assert!(rig["others"].is_array(), "the patch grid gets the other spaces' fixtures");
     let r: Value = serde_json::from_str(&http_h(p, "POST", "/api/setup/main/addFixture", Some(json!({"channel": 900})), &key).1).unwrap();
     assert_eq!(r["ok"], false);
     assert!(r["message"].as_str().unwrap().contains("Node build"));
-    // wrong keys: five, then a minute's wait
-    for _ in 0..5 { assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", "nope")]).0, 403); }
-    assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", "nope")]).0, 429);
+    // edits made unlocked log as the programmer
+    let log = get(p, "/api/log?n=20");
+    assert!(log.as_array().unwrap().iter().any(|e| e["type"] == "save" || e["by"] == "Programmer"), "{}", log);
+    // changing the PIN needs the current one
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "9", "pin": "1357"})), &key).1).unwrap()["ok"], false);
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "2468", "pin": "1357"})), &key).1).unwrap()["ok"], true);
+    assert!(std::fs::read_to_string(format!("{}/rig.json", dir)).map(|s| s.contains("_access") && !s.contains("1357")).unwrap_or(false), "kept hashed in rig.json");
+    // LOCK ends the session
+    http_h(p, "POST", "/api/setup/lock", Some(json!({})), &key);
+    assert_eq!(http_h(p, "GET", "/api/config", None, &key).0, 403);
+    // wrong PINs: five, then a minute's wait (the change above counted one)
+    for _ in 0..4 { assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "0000"}))).0, 403); }
+    assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "1357"}))).0, 429);
     // the programmer's page
     assert!(get_text(p, "/setup").contains("v2/setup.js"));
     assert_eq!(http(p, "GET", "/setup/", None).0, 302);
 }
 
 #[test]
-fn setup_is_off_without_a_programmer_key() {
+fn first_setup_sets_the_programmer_pin() {
     let dir = tmpdir("noprog");
     let p = 18690;
     let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into()]);
     wait_up(p);
     let (code, body) = http(p, "GET", "/api/config", None);
     assert_eq!(code, 403);
-    assert!(body.contains("--programmer-token"));
-    assert_eq!(get(p, "/api/setup/whoami")["enabled"], false);
+    assert!(body.contains("Set a programmer PIN"), "{}", body);
+    assert_eq!(get(p, "/api/setup/whoami")["pinSet"], false);
+    assert_eq!(post(p, "/api/setup/pin", json!({"pin": "12"}))["ok"], false, "too short");
+    let r = post(p, "/api/setup/pin", json!({"pin": "8642"}));
+    assert_eq!(r["ok"], true, "{}", r);
+    let sess = r["session"].as_str().unwrap().to_string();
+    assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", sess.as_str())]).0, 200);
+    assert_eq!(get(p, "/api/setup/whoami")["pinSet"], true);
+    // once set, a second "first" PIN is refused
+    assert_eq!(http(p, "POST", "/api/setup/pin", Some(json!({"pin": "1111"}))).0, 403);
 }

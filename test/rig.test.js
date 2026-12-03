@@ -100,3 +100,19 @@ test('a saved rig loads on restart', () => {
   assert.deepEqual(b.space('main').groups.saved_group.ch, a.space('main').groups.saved_group.ch);
   assert.equal(b.rigState('main').edited, true);
 });
+
+test('the patch grid places a batch at the start addresses it planned, all or nothing', () => {
+  const e = make();
+  const st = e.rigState('greenscreen');
+  assert.ok(Array.isArray(st.others) && st.others.length, 'the grid sees the other spaces\' fixtures');
+  assert.ok(st.others.every(o => o.space && o.u && o.addr && o.n >= 1));
+  // flowed into gaps: the addresses need not be in a row
+  const r = e.editRig('greenscreen', 'addFixture', { channel: 10, type: 'fluotec_studioled_2ch', universe: 5, addresses: [1, 3, 20], label: 'Fill' });
+  assert.deepEqual(r.added, [10, 11, 12]);
+  assert.deepEqual(e.rigState('greenscreen').fixtures.filter(f => f[0] >= 10 && f[0] <= 12).map(f => f[3]), [1, 3, 20]);
+  assert.match(r.message, /5\/1, 3, 20/);
+  // an overlap anywhere in the batch patches none of it
+  assert.throws(() => e.editRig('greenscreen', 'addFixture', { channel: 20, type: 'fluotec_studioled_2ch', universe: 5, addresses: [40, 21] }), /overlap|already|uses/i);
+  assert.ok(!e.rigState('greenscreen').fixtures.some(f => f[0] === 20), 'nothing from a refused batch stays');
+  assert.throws(() => e.editRig('greenscreen', 'addFixture', { channel: 30, type: 'fluotec_studioled_2ch', universe: 5, addresses: [600] }), /1 to 512/);
+});

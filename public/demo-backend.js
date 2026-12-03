@@ -34,7 +34,8 @@ export function createDemoBackend(config, library = {}) {
     ['GET', /^\/api\/looks\/([^/]+)\/([^/]+)$/, (b, m) => engine.lookDef(m[1], m[2]) || { error: 'not found' }],
     ['GET', /^\/api\/spaces\/([^/]+)\/patch$/, (b, m) => { const S = engine.space(m[1]); return { id: S.id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, palettes: S.cfg.palettes || {}, workLights: S.cfg.workLights?.group || null }; }],
     // Setup (programmer): the demo page is always in programmer mode, so these need no key here.
-    ['GET', /^\/api\/setup\/whoami$/, () => ({ ok: true, programmer: true, enabled: true, demo: true })],
+    ['GET', /^\/api\/setup\/whoami$/, () => ({ ok: true, programmer: true, enabled: true, pinSet: true, demo: true })],
+    ['POST', /^\/api\/setup\/(lock|unlock|pin)$/, () => ({ ok: true, programmer: true, message: 'The demo has no PIN' })],
     ['GET', /^\/api\/setup\/([^/]+)\/rig$/, (b, m) => engine.rigState(m[1])],
     ['POST', /^\/api\/setup\/([^/]+)\/check\/([^/]+)$/, (b, m) => engine.editRig(m[1], m[2], { ...(b.args || {}), check: true })],
     ['POST', /^\/api\/setup\/([^/]+)\/reset$/, (b, m) => engine.editRig(m[1], 'reset', {}, { by: 'programmer', override: !!b.override })],

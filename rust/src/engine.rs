@@ -1158,6 +1158,23 @@ impl Engine {
 impl Engine {
     /// Take the rig edits (rig.json, or the leader's): each space named uses its edited patch and palettes, the
     /// others go back to the station file. Groups stay as the station file has them in this build.
+    /// The shared programmer PIN record, kept with the rig (rig_state._access) so it is saved in rig.json and
+    /// goes to the peer copy with the patch. None clears it.
+    pub fn programmer_access(&self) -> Option<&Value> { self.rig_state.get("_access") }
+    pub fn set_programmer_pin(&mut self, access: Option<&Value>, by: &str) -> Result<Value, String> {
+        if let Some(a) = access { if !crate::access::valid_record(a) { return Err("Bad PIN record".into()); } }
+        let had = self.rig_state.contains_key("_access");
+        match access {
+            Some(a) => { self.rig_state.insert("_access".into(), json!({"salt": a["salt"], "hash": a["hash"], "iter": a["iter"], "at": iso(self.now())})); }
+            None => { self.rig_state.remove("_access"); }
+        }
+        self.update_looks_tag();
+        self.rig_dirty = true;
+        self.changed = true;
+        let what = if access.is_none() { "Programmer PIN cleared" } else if had { "Programmer PIN changed" } else { "Programmer PIN set" };
+        self.log("setup", json!({"by": by, "message": what}));
+        Ok(json!({"ok": true, "message": what.replace("Programmer ", "")}))
+    }
     pub fn load_rig(&mut self, v: &Value) {
         self.rig_state = v.as_object().cloned().unwrap_or_default();
         let ids: Vec<String> = self.spaces.keys().cloned().collect();

@@ -32,8 +32,9 @@ Other options: `--station=kgo` (or `LX_STATION=kgo`), `--config=path/to/station.
 station), `--port=8080`, `--data=dir` (saved looks, state and the event log; default `data/<station>/`),
 `--unicast=10.x.x.x` (send sACN to one node instead of multicast), `--iface=10.x.x.x` (network card for multicast),
 `--no-sacn`, `--token=secret` (require a token on every command; GET commands take `&token=`; both copies need the
-same token), `--programmer-token=secret` (or `LX_PROGRAMMER_TOKEN`: turns on the programmer's Setup screens and
-look editing, see Programmer setup below; without it they are off) and `--node=A --peer=http://other-copy:8080` (run
+same token), `--programmer-timeout=30` (minutes without Setup work before a programmer tab locks again),
+`--programmer-pin=1234` (sets the Setup PIN at start if none is set yet) and `--clear-programmer-pin` (forgets it; see
+Programmer setup below) and `--node=A --peer=http://other-copy:8080` (run
 as one of two copies, see Redundancy below).
 
 Try it from a terminal while the panel is open:
@@ -375,20 +376,39 @@ not inside the real viewers, which need a GPU browser.
 Patching, groups, palettes, look editing and the controller's config are for the lighting programmer only. Operators
 in the control rooms see STUDIO, B STUDIOS and LOG, nothing else.
 
-- **Turning it on:** start the controller with `--programmer-token=<key>` (or `LX_PROGRAMMER_TOKEN`). Set the same key
-  on both copies. With no key set, Setup and look editing are off everywhere.
-- **Getting in:** open `http://<controller>:8080/setup` and enter the key. That tab shows EDIT, PATCH, GROUPS,
-  PALETTES, sACN and CONFIG beside the operator pages, until LOCK or the tab is closed. Nothing on the operator page
-  links there.
+- **No sign-in to run the show:** STUDIO, B STUDIOS, LOG, the panels, the Stream Deck, Companion and the PCR triggers
+  are open to the control room, as they are today. There are no user accounts.
+- **One shared programmer PIN unlocks Setup:** open `http://<controller>:8080/setup`. The first time, it asks for a PIN
+  (4 to 12 characters, typed on its keypad or a keyboard); after that it asks for that PIN. There is nothing to put in a
+  config file or environment variable. The PIN is kept hashed (PBKDF2) with the rig in `rig.json` and goes to the peer
+  copy, so one PIN works on both controllers. CHANGE PIN on CONFIG asks for the current PIN and a new one.
+- **Unlocked:** that tab shows EDIT, PATCH, GROUPS, PALETTES, sACN and CONFIG beside the operator pages. It locks again
+  on LOCK, when the tab closes, or after 30 minutes without Setup work (`--programmer-timeout`). Nothing on the
+  operator page links there. Changes made unlocked show in the log as Programmer, and so do unlocks, locks, PIN changes
+  and wrong PINs (with the address they came from).
 - **Enforced by the controller, not just hidden:** every Setup route, `GET /api/config` and the look editing routes
-  (save, capture, delete, preview, rollback) answer 403 without the key in the `x-lx-programmer` header. Five wrong
-  keys in a minute from one address get 429 for a minute, and each wrong key is logged. Firing looks, on air, panic,
-  trims, the rundown, Companion and the KGO 3D feed are unchanged.
-- **PATCH:** add fixtures (channel, how many, mode/profile, universe and start address, label, optional group), edit
-  them, or delete them. NEXT FREE CHANNEL and NEXT FREE ADDRESS find room; a fixture can't overlap another one's
-  addresses in any space. Modes come from the rig and from the profile library in `config/fixtures/`; library profiles
-  stay marked UNCONFIRMED until checked on a real fixture. DELETE first lists the groups it comes out of and the looks
-  that recorded it; those looks get a new version without it, so ROLLBACK brings it back.
+  (save, capture, delete, preview, rollback) answer 403 without an unlocked session in the `x-lx-programmer` header.
+  Five wrong PINs in a minute from one address get 429 for a minute. Firing looks, on air, panic, trims, the rundown,
+  Companion and the KGO 3D feed are unchanged.
+- **Forgot the PIN:** restart the leading copy once with `--clear-programmer-pin`; the next visit to `/setup` asks for a
+  new one. (Anyone who reaches `/setup` while no PIN is set can set it, so set one at install.)
+- **PATCH:** a grid of all 512 addresses of one universe, 32 to a row, the way console patch screens show it (Eos's
+  patch by address, grandMA's and Onyx's patch grids). Each fixture fills its footprint in a colour for its mode, with
+  its channel number on its first address; another space's fixtures on the same universe show hatched grey; the free
+  ranges are listed under the grid with their sizes. To add fixtures, pick the mode, how many and the first channel,
+  then place them before patching:
+  - **FLOW INTO GAPS** (Eos's "next available"): from a start address (1, or the free address or range clicked), each
+    fixture takes the next free run it fits in. GAP AFTER EACH leaves that many addresses empty after each one
+    (grandMA's offset), and KEEP TOGETHER puts the whole batch in one unbroken block.
+  - **PICK ADDRESSES:** click a free address on the grid for each fixture in turn, or type the start addresses.
+
+  The grid previews every planned fixture: green where it fits, red where it doesn't, and the reason beside the form
+  (overlaps channel 909 at 5, runs past 512, no room left, channel already patched). PATCH stays off until all of them
+  fit, and the batch is patched all or nothing. Click a patched fixture to see its addresses and groups, edit or
+  delete it; LIST shows every fixture in a filterable table. Modes come from the rig and from the profile library in
+  `config/fixtures/`; library profiles stay marked UNCONFIRMED until checked on a real fixture. DELETE first lists the
+  groups it comes out of and the looks that recorded it; those looks get a new version without it, so ROLLBACK brings
+  it back.
 - **GROUPS:** create, rename and delete groups, add and take out channels (`101-110, 205`). A group plays on one
   universe, like the imported Eos groups. The work-light, CCT, trim and hit groups are locked.
 - **PALETTES:** Intensity, Colour and Preset palettes (the Eos IP, CP and PR numbers). The Eos import brings in the
@@ -400,10 +420,13 @@ in the control rooms see STUDIO, B STUDIOS and LOG, nothing else.
 - **Where edits live:** on the controller in `data/<station>/rig.json`, copied to the peer, and sent to the KGO 3D
   link (`patch` messages go again after each edit). RESET TO STATION FILE drops a space's edits. Edits follow the
   on-air lockout. Re-importing the Eos show changes the station file, not `rig.json`.
-- **Rust build:** plays palettes in looks, reads `rig.json` and the peer's edits, and has the same key gate. Editing the
+- **Rust build:** plays palettes in looks, reads `rig.json` and the peer's edits, and has the same PIN, sessions and
+  gate (the PIN record is the same, so the two builds share it). Editing the
   patch, groups and palettes runs on the Node build only for now.
 
-API (all need the key except whoami): `GET /api/setup/whoami`, `GET /api/setup/<space>/rig`,
+API (all need an unlocked session except whoami, unlock, lock and setting the first PIN): `GET /api/setup/whoami`,
+`POST /api/setup/unlock {"pin"}` (answers a session), `POST /api/setup/lock`, `POST /api/setup/pin {"pin", "current"}`,
+`GET /api/setup/<space>/rig`,
 `POST /api/setup/<space>/<action>` with `{"args": {...}}` for addFixture, editFixture, deleteFixture, createGroup,
 editGroup, deleteGroup, assign, unassign, savePalette and deletePalette, `POST /api/setup/<space>/check/<action>` (what
 it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
@@ -435,7 +458,7 @@ it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
   (see Shared rundown); which PCR system sends the playlist cues is still open.
 - A real light sensor: the rooftop takes readings at `POST /api/spaces/rooftop/sensor {"lux": n}`; a sensor box
   (for example an IoCore2 0-10 V input) would post there.
-- User logins and permissions: one shared programmer key, and an optional shared token for commands.
+- Per-person logins: by design there are none; the show runs without sign-in, and Setup has one shared PIN.
 - Patch editing in the Rust build (it plays edits made on the Node build).
 - Failover tested on real nodes and switches (it is tested here between two processes on one machine), and each
   node's behaviour when both copies stop.
@@ -457,7 +480,7 @@ Each panel remembers its view; TILES is the default.
 
 `rundown.html` and `deck.html` open the same page on that view. Behind the nav: B STUDIOS (every secondary space on
 one page) and LOG. The programmer's tab (`/setup`, see Programmer setup) adds EDIT, PATCH, GROUPS, PALETTES, sACN (live
-output per universe, every address labelled from the patch) and CONFIG (read only).
+output per universe, every address labelled from the patch) and CONFIG (read only, plus CHANGE PIN).
 The first panel is still at `legacy.html`.
 
 EDIT has a LAYOUT switch for the group controls, remembered per panel: **FADERS** (the default: short up/down

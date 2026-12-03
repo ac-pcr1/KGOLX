@@ -14,7 +14,8 @@ const HTTP = 18080, RT = 17788, CL = 17789;
 const base = `http://127.0.0.1:${HTTP}`;
 let proc, dataDir;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const KEY = 'test-programmer-key';
+const PIN = '2468';
+let KEY = null; // the programmer session, from unlocking with the PIN
 const post = (p, b = {}, key = KEY) => fetch(base + p, { method: 'POST', headers: key ? { 'x-lx-programmer': key } : {}, body: JSON.stringify(b) }).then(r => r.json());
 const get = (p, key = KEY) => fetch(base + p, { headers: key ? { 'x-lx-programmer': key } : {} }).then(r => r.json());
 const status = (p, method = 'GET', key = null) => fetch(base + p, { method, headers: key ? { 'x-lx-programmer': key } : {}, ...(method === 'POST' ? { body: '{}' } : {}) }).then(r => r.status);
@@ -22,8 +23,8 @@ const ROOT = new URL('..', import.meta.url).pathname;
 
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-'));
-  proc = spawn(process.execPath, ['src/server.js', `--port=${HTTP}`, `--rosstalk=${RT}`, `--closures=${CL}`, `--data=${dataDir}`, '--unicast=127.0.0.1', `--programmer-token=${KEY}`], { cwd: ROOT, stdio: 'pipe' });
-  for (let i = 0; i < 50; i++) { try { await get('/api/state'); return; } catch { await sleep(100); } }
+  proc = spawn(process.execPath, ['src/server.js', `--port=${HTTP}`, `--rosstalk=${RT}`, `--closures=${CL}`, `--data=${dataDir}`, '--unicast=127.0.0.1', `--programmer-pin=${PIN}`], { cwd: ROOT, stdio: 'pipe' });
+  for (let i = 0; i < 50; i++) { try { await get('/api/state'); KEY = (await post('/api/setup/unlock', { pin: PIN }, null)).session; return; } catch { await sleep(100); } }
   throw new Error('server did not start');
 });
 after(() => { proc.kill('SIGTERM'); });
@@ -211,6 +212,14 @@ test('two copies: the follower passes commands on, takes over when the leader di
   const procB = startCopy('B', PB, PA, dirB);
   try {
     assert.ok(await waitFor(async () => (await A.get('/api/peer')).role === 'leader' && (await B.get('/api/peer')).role === 'follower'), 'A leads, B follows');
+    // first run: the Setup PIN is set on B, goes through A, and is kept (hashed) by both
+    assert.equal((await B.get('/api/setup/whoami')).pinSet, false);
+    const set = await B.post('/api/setup/pin', { pin: '1357' });
+    assert.equal(set.ok, true, set.message); assert.ok(set.session, 'setting the first PIN unlocks that tab');
+    assert.ok(await waitFor(async () => (await B.get('/api/setup/whoami')).pinSet && (await A.get('/api/setup/whoami')).pinSet), 'both copies have the PIN');
+    assert.ok((await A.post('/api/setup/unlock', { pin: '1357' })).session, 'the same PIN unlocks the other copy');
+    const saved = fs.readFileSync(path.join(dirA, 'rig.json'), 'utf8');
+    assert.ok(/"_access"/.test(saved) && !saved.includes('1357'), 'kept hashed');
     // a panel on B: run by A
     const r = await B.post('/api/spaces/main/fire', { look: 'night', fade: 0, by: 'director on B' });
     assert.equal(r.ok, true);
@@ -247,17 +256,35 @@ test('two copies: the follower passes commands on, takes over when the leader di
   }
 });
 
-test('Setup is programmer only: the server refuses patch, look editing and config without the key', async () => {
-  assert.equal((await get('/api/setup/whoami', null)).programmer, false);
+test('Setup is programmer only: the server refuses patch, look editing and config until the PIN unlocks it', async () => {
+  const who = await get('/api/setup/whoami', null);
+  assert.equal(who.programmer, false); assert.equal(who.pinSet, true); assert.equal(who.timeoutMin, 30);
   assert.equal((await get('/api/setup/whoami')).programmer, true);
   assert.equal(await status('/api/setup/main/rig'), 403);
   assert.equal(await status('/api/config'), 403);
   assert.equal(await status('/api/setup/main/addFixture', 'POST'), 403);
   assert.equal(await status('/api/spaces/interview/looks/standard/save', 'POST'), 403);
   assert.equal(await status('/api/spaces/interview/preview', 'POST'), 403);
-  assert.equal(await status('/api/setup/main/rig', 'GET', 'wrong'), 403);
-  // operators keep the Studio: firing a look needs no key
+  assert.equal(await status('/api/setup/main/rig', 'GET', 'made-up-session'), 403);
+  // operators keep the Studio: firing a look needs no PIN
   assert.equal((await post('/api/spaces/interview/fire', { look: 'standard' }, null)).ok, true);
+  // a wrong PIN is refused and logged; LOCK ends a session
+  assert.equal((await fetch(base + '/api/setup/unlock', { method: 'POST', body: JSON.stringify({ pin: '0000' }) })).status, 403);
+  assert.ok((await get('/api/log?n=20', null)).some(e => e.type === 'refused' && /Wrong programmer PIN/.test(e.message)));
+  const tmp = (await post('/api/setup/unlock', { pin: PIN }, null)).session;
+  assert.equal(await status('/api/setup/main/rig', 'GET', tmp), 200);
+  await post('/api/setup/lock', {}, tmp);
+  assert.equal(await status('/api/setup/main/rig', 'GET', tmp), 403);
+  // changing the PIN needs the current one
+  assert.equal((await post('/api/setup/pin', { current: '9999', pin: '13579' })).ok, false);
+  assert.equal((await post('/api/setup/pin', { pin: '13579' }, null)).ok, false);
+  assert.equal((await post('/api/setup/pin', { current: PIN, pin: '13579' })).ok, true);
+  assert.ok((await post('/api/setup/unlock', { pin: '13579' }, null)).session);
+  assert.equal((await post('/api/setup/pin', { current: '13579', pin: PIN })).ok, true);
+  // edits made unlocked log as the programmer
+  await post('/api/setup/main/createGroup', { label: 'Log test', by: 'someone' });
+  assert.ok((await get('/api/log?n=10', null)).some(e => e.type === 'rig' && e.by === 'Programmer'));
+  await post('/api/setup/main/reset', {});
 });
 
 test('Patch, groups and palettes: edits reach the output, the saved rig and the KGO 3D link', async () => {
