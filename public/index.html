@@ -2,25 +2,13 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>KGOLX · Director Panel</title>
-<link rel="stylesheet" href="panel.css">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KGOLX · Studio (rundown)</title>
+<link rel="stylesheet" href="v2/core.css">
 </head>
-<body>
-<header>
-  <div class="brand"><b id="brand">KGOLX</b><span id="stationName" class="station"></span><span id="role" class="role"></span><span id="demoTag" class="demo" hidden>DEMO · runs in your browser</span></div>
-  <div id="health" class="health"></div>
-  <div class="global">
-    <label class="cctAll">Match color temp <input id="cctAll" type="range" min="3200" max="5600" step="100" value="5600"><span id="cctAllV">5600 K</span></label>
-    <button id="panicAll" class="panic">WORK LIGHT · ALL</button>
-    <button id="releaseAll" class="ghost">Release</button>
-  </div>
-</header>
-<nav id="strip" class="strip" aria-label="All spaces at a glance"></nav>
-<nav id="tabs" class="tabs"></nav>
-<main id="view"></main>
-<div id="toast" class="toast" hidden></div>
-<dialog id="confirm"><form method="dialog"><p id="confirmText"></p><menu><button value="no" class="ghost">Cancel</button><button value="yes" class="danger" id="confirmYes">Override</button></menu></form></dialog>
-<script type="module" src="app.js"></script>
+<body data-design="rundown">
+<div class="pad dim m">CONNECTING…</div>
+<script src="v2/core.js"></script>
+<script src="v2/design-rundown.js"></script>
 </body>
 </html>

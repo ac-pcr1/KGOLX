@@ -211,7 +211,7 @@
       "chases": {
         "_about": "Placeholder hits, same shape as KGO's. Steps override only the groups they name; the look underneath shows through the rest.",
         "bigwin": {
-          "label": "Big win",
+          "label": "Sports FX",
           "runSec": 20,
           "loop": false,
           "returnFadeSec": 2,

@@ -954,7 +954,7 @@ impl Engine {
             } else { Value::Null };
             let def = s.look.as_deref().filter(|l| *l != "auto").and_then(|l| self.look_def(&s.id, l));
             let chase_label = |n: &str| s.chases.get(n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.to_string());
-            let look_label = if let Some(c) = &s.chase { json!(format!("Hit: {}", chase_label(&c.name))) }
+            let look_label = if let Some(c) = &s.chase { json!(format!("FX: {}", chase_label(&c.name))) }
                 else if s.look.as_deref() == Some("auto") { json!("Auto (sensor)") }
                 else if s.cfg.ltp { self.stack_label(s) }
                 else { def.and_then(|d| d.label.clone()).map(Value::from).unwrap_or(Value::Null) };

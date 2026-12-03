@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Builds dist/demo.html: one self-contained page with the director panel and the real engine
+// Builds dist/demo.html (the Rundown panel) and dist/demo-<station>-legacy.html (the first panel): self-contained pages and the real engine
 // running in the browser (simulated studios, no server, no network). Good for showing people.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -18,7 +18,7 @@ if (!stations.length) { console.error(`No station file ${want}`); process.exit(2
 fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
 for (const id of stations) {
   const config = JSON.parse(read(`config/stations/${id}.json`));
-  const html = read('public/index.html');
+  const html = read('public/legacy.html');
   const js = [
     '// ---- station.js ----', strip(read('src/station.js')),
     '// ---- engine.js ----', strip(read('src/engine.js')),
@@ -33,13 +33,13 @@ for (const id of stations) {
     .replace('<script type="module" src="app.js"></script>', () => `<script type="module">\n${js.replace(/<\/script/gi, '<\\/script')}\n</script>`)
     .replace('<title>KGOLX · Director Panel</title>', `<title>${title} · Director Panel (demo)</title>`)
     .replace('<b id="brand">KGOLX</b>', `<b id="brand">${title}</b>`);
-  const names = [`demo-${id}.html`, ...(id === 'kgo' ? ['demo.html'] : [])];
+  const names = [`demo-${id}-legacy.html`];
   for (const n of names) fs.writeFileSync(path.join(ROOT, 'dist', n), out);
   console.log(`Wrote ${names.map(n => `dist/${n}`).join(' and ')} (${Math.round(out.length / 1024)} KB)`);
 }
 
 // Panel v2 Studio designs: dist/demo-<station>-<design>.html, same in-page engine, the v2 shell and one design.
-const DESIGNS = ['touch', 'rundown', 'dual'];
+const DESIGNS = ['rundown', 'deck'];
 for (const id of stations) {
   const config = JSON.parse(read(`config/stations/${id}.json`));
   const title = config.panel?.title || config.controller?.name || 'KGOLX';
@@ -54,8 +54,8 @@ for (const id of stations) {
       .replace('<link rel="stylesheet" href="v2/core.css">', () => `<style>\n${read('public/v2/core.css')}\n</style>`)
       .replace(/<script src="v2\/core.js"><\/script>\s*<script src="v2\/design-[a-z]+.js"><\/script>/, () => `<script type="module">\n${js}\n</script>`)
       .replace(/<title>[^<]*<\/title>/, `<title>${title} · Studio ${d} (demo)</title>`);
-    const n = `demo-${id}-${d}.html`;
-    fs.writeFileSync(path.join(ROOT, 'dist', n), out);
-    console.log(`Wrote dist/${n} (${Math.round(out.length / 1024)} KB)`);
+    const ns = [`demo-${id}-${d}.html`, ...(d === 'rundown' ? [`demo-${id}.html`, ...(id === 'kgo' ? ['demo.html'] : [])] : [])];
+    for (const n of ns) fs.writeFileSync(path.join(ROOT, 'dist', n), out);
+    console.log(`Wrote ${ns.map(n => `dist/${n}`).join(', ')} (${Math.round(out.length / 1024)} KB)`);
   }
 }

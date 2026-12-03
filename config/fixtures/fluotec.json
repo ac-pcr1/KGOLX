@@ -8,7 +8,9 @@
       "types": [
         "fluotec_studioled_2ch",
         "fluotec_studioled_1ch",
-        "fluotec_studioled_std"
+        "fluotec_studioled_std",
+        "fluotec_vegalux_style_reduced",
+        "fluotec_vegalux_style_std"
       ]
     },
     "CineLight C200Q": {
@@ -25,7 +27,8 @@
     "https://fluotec.net/cinelight-c200q/ (C200Q: '2 or 19 DMX channels'; HSI, XY, filters, virtual gel library; CCT 2700-6500K, extended 2700-10000K; LumenRadio)",
     "https://fluotec.net/wp-content/uploads/2024/04/cl-200q-cutsheet.pdf (C200Q cutsheet: 'DMX 2 or 17 channels'; +/- green; no channel chart)",
     "https://www.slideshare.net/slideshow/cinelight-color-interchangeable-diffusion-dmx-led-panels/251022274 (CineLight Color brochure: 19 DMX channels; menus CCT, RGBWW, HSI, XY, Filters, Effects; no chart)",
-    "https://fluotec.net/wp-content/uploads/2024/04/cl-400-cutsheet.pdf and cl-100-cutsheet.pdf (sent by AC Dec 3: 'DMX 2 or 17 channels', no chart)"
+    "https://fluotec.net/wp-content/uploads/2024/04/cl-400-cutsheet.pdf and cl-100-cutsheet.pdf (sent by AC Dec 3: 'DMX 2 or 17 channels', no chart)",
+    "https://manuals.online/fluotec/lighting-equipment/vegalux-300-hp-bicolor/user-manual/12hkq (VegaLux 300 HP Bicolor G6LED300, same manual AC found on manuals.plus: REDUCED and STANDARD modes; channels 1 Dim, 2 Dim fine, 3 CCT 3000-5600K, 4 Strobe, 5 Zoom, 6 Dim curve, 7 Dim speed, 8 Refresh rate, 9 Fan mode; which channels make up REDUCED is not shown)"
   ],
   "types": {
     "fluotec_studioled_2ch": {
@@ -137,6 +140,90 @@
         "Effect speed"
       ],
       "_note": "Three CineLight cutsheets (100, 200Q, 400) say 17 channels; the C200Q product page says 19. 17 is the likelier count. Channel order unknown: not patchable until Fluotec's GDTF, the printed chart or a photo of the fixture's DMX menu arrives."
+    },
+    "fluotec_vegalux_style_std": {
+      "model": "Fluotec newer HP bicolor layout, VegaLux 300 HP STANDARD mode used as a baseline (draft)",
+      "candidateFor": [
+        "StudioLED 450 HP, if its firmware follows the newer layout"
+      ],
+      "footprint": 9,
+      "params": [
+        [
+          "Intensity",
+          1,
+          2,
+          1
+        ],
+        [
+          "Color_Temperature",
+          3,
+          1,
+          3
+        ],
+        [
+          "Strobe",
+          4,
+          1,
+          5
+        ],
+        [
+          "Zoom",
+          5,
+          1,
+          5
+        ],
+        [
+          "Dim_Curve",
+          6,
+          1,
+          5
+        ],
+        [
+          "Dim_Speed",
+          7,
+          1,
+          5
+        ],
+        [
+          "Refresh",
+          8,
+          1,
+          5
+        ],
+        [
+          "Fan",
+          9,
+          1,
+          5
+        ]
+      ],
+      "defaults": {
+        "Strobe": 0,
+        "Dim_Curve": 255,
+        "Dim_Speed": 200,
+        "Refresh": 0,
+        "Fan": 20
+      },
+      "_note": "Dim plus fine read as 16-bit intensity. A panel has no zoom, so the StudioLED may skip or reuse channel 5. The StudioLED 650 HP manual (2CH dim+CCT default) is the closer source; this is the fallback if the fixture's menu shows a 9-channel STANDARD mode. REDUCED is probably the first 3 channels: unconfirmed."
+    },
+    "fluotec_vegalux_style_reduced": {
+      "model": "Fluotec newer HP bicolor layout, REDUCED mode (assumed channels 1-3, draft)",
+      "footprint": 3,
+      "params": [
+        [
+          "Intensity",
+          1,
+          2,
+          1
+        ],
+        [
+          "Color_Temperature",
+          3,
+          1,
+          3
+        ]
+      ],
+      "_note": "Assumed from the STANDARD table order; the manual does not say which channels REDUCED keeps."
     }
   },
   "roomPlan": {

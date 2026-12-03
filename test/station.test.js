@@ -137,7 +137,7 @@ test('KFSN server: --station=kfsn, panel tabs, Companion hits, live feed, RossTa
     // Companion: no space given means the station's hit space
     const r = await get('/api/chase?chase=flash');
     assert.equal(r.ok, true);
-    assert.match(await get('/api/companion/main'), /^Hit: Flash · \ds$/);
+    assert.match(await get('/api/companion/main'), /^FX: Flash · \ds$/);
     await get('/api/chase/stop');
     // RossTalk
     const sock = net.connect(P + 1, '127.0.0.1');

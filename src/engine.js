@@ -660,7 +660,7 @@ export class Engine {
         const def = S.look && S.look !== 'auto' ? this.lookDef(S.id, S.look) : null;
         return {
           id: S.id, name: S.cfg.name, kind: S.cfg.kind, look: S.look, groups: Object.keys(S.groups),
-          lookLabel: S.chase ? `Hit: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : S.cfg.ltp ? this._stackLabel(S) : def?.label || null,
+          lookLabel: S.chase ? `FX: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : S.cfg.ltp ? this._stackLabel(S) : def?.label || null,
           stack: S.cfg.ltp ? [...S.stack] : null, sections: S.cfg.sections || null,
           onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, preview: !!S.preview,
           groupLabels: Object.fromEntries(Object.entries(S.cfg.groups || {}).filter(([, d]) => d.label).map(([g, d]) => [g, d.label])),

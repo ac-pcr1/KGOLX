@@ -179,7 +179,7 @@
   },
   "hits": {
     "niners": {
-      "label": "49ers win",
+      "label": "49ers FX",
       "kind": "palettes",
       "effect": "91",
       "base": [
@@ -193,7 +193,7 @@
       "why": "Effect 91 ATG FX 49rs (macro ATG FX 49rs): palettes 901 gold and 902 alternating, on the ATG look. Eos gives the steps no time, so each holds half a second."
     },
     "warriors": {
-      "label": "Warriors win",
+      "label": "Warriors FX",
       "kind": "palettes",
       "effect": "92",
       "base": [
@@ -205,7 +205,7 @@
       "why": "Effect 92 Warriors ATF FX (macro ATG FX Warriors): palettes 903 and 904, one-second crossfades, on the Dubs ATG look."
     },
     "disco": {
-      "label": "ATG disco",
+      "label": "Rainbow FX",
       "kind": "rainbow",
       "effect": "917",
       "effectChannelsFrom": "900/49.9",
@@ -219,7 +219,7 @@
       "why": "Cue 49.9 ATG DISCO runs effect 917 Rainbow RGB on its fixtures; six hues stand in for the rainbow."
     },
     "flash": {
-      "label": "Promo flash",
+      "label": "Promo Flash",
       "kind": "flash",
       "effect": "32",
       "effectChannelsFrom": "1/10.2",

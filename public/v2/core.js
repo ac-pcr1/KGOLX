@@ -143,10 +143,10 @@
     h('div', { class: 'sname' }, (S.name || 'STUDIO').toUpperCase()),
     h('span', { class: 'tag' }, 'BROADCAST DAY · NO AUTO-RESET'),
     S.preview ? h('span', { class: 'tag prev' }, 'PREVIEW') : null,
-    S.chase ? h('span', { class: 'tag hit' }, `HIT ${S.chase.label.toUpperCase()}${S.chase.remainingSec != null ? ` ${S.chase.remainingSec}s` : " LOOP"}`) : null,
+    S.chase ? h('span', { class: 'tag hit' }, `FX ${S.chase.label.toUpperCase()}${S.chase.remainingSec != null ? ` ${S.chase.remainingSec}s` : " LOOP"}`) : null,
     h('div', { class: 'stack' }, h('span', { class: 'mut' }, 'LIVE '), S.look && S.look !== 'off' ? (S.lookLabel || lx.label(S, S.look)) : 'BLACKOUT'),
     h('div', { class: 'bar fade' }, h('i', { style: { width: `${Math.round((S.fadeProgress ?? 1) * 100)}%` } })),
-    S.chase ? h('button', { onclick: () => lx.stopHit(S.id) }, 'STOP HIT') : null,
+    S.chase ? h('button', { onclick: () => lx.stopHit(S.id) }, 'STOP FX') : null,
     opts.noAir ? null : h('button', { class: 'airbtn' + (S.onAir ? ' on' : ''), onclick: () => lx.onAir(S.id, !S.onAir) }, S.onAir ? 'ON AIR · LOCKED' : 'ON AIR'));
   lx.hitLabel = (S, n) => S.hits?.find(x => x.name === n)?.label || n;
   // Look definitions (for "then" links): fetched once per look.

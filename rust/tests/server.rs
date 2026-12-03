@@ -100,7 +100,7 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     // Companion: no space given means the station's hit space
     assert_eq!(get(p, "/api/chase?chase=flash")["ok"], true);
     let t = get_text(p, "/api/companion/main");
-    assert!(t.starts_with("Hit: Flash · ") && t.ends_with('s'), "{}", t);
+    assert!(t.starts_with("FX: Flash · ") && t.ends_with('s'), "{}", t);
     get(p, "/api/chase/stop");
     // RossTalk
     let mut s = TcpStream::connect(("127.0.0.1", p + 1)).unwrap();

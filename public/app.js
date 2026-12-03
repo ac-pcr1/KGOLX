@@ -191,7 +191,7 @@ function hitsPanel(s) {
   if (!s.hits?.length) return null;
   const c = s.chase;
   return h('div', { class: 'hits' },
-    h('h3', {}, 'Hits', h('span', {}, 'chases for big wins; they return to the look underneath')),
+    h('h3', {}, 'Effects', h('span', {}, 'Auto-return to live look')),
     h('div', { class: `row ${s.onAir ? 'locked' : ''}` }, s.hits.map(x => h('button', {
       class: `look hit ${c?.name === x.name ? 'cur' : ''}`,
       onclick: () => act(`/api/spaces/${s.id}/chase`, { chase: x.name }),

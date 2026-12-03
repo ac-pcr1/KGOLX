@@ -62,8 +62,8 @@ the page.
 - **Looks** are per space, in the station file (`config/stations/kgo.json`), as group levels or as DMX addresses
   (`channels`, percent). Studio's looks are imported from Eos (see below): dayparts Morning, Midday, Afternoon,
   Afternoon 2, Night, and specials ATG, Dubs ATG, Election, BTH, Promo, Interview.
-- **Hits** (Studio): a short bank of chases for big sports moments, from the Eos effects: 49ers win, Warriors win,
-  ATG disco and Promo flash. A hit's steps change only the addresses or groups they name, so talent light stays as
+- **Effects** (Studio): a short bank of sports and promo effects from the Eos effects: 49ers FX, Warriors FX,
+  Rainbow FX and Promo Flash. A hit's steps change only the addresses or groups they name, so talent light stays as
   the look had it. A hit runs for its set time and then fades back to the look that was up; a looping hit runs until
   stopped; Stop ends either early. Hits obey on-air lockout like looks, are refused while the work light is on, and the
   work light stops a running hit. Firing a look ends a hit. Every start and stop is logged.
@@ -185,19 +185,19 @@ Use Companion's **Generic HTTP** module pointed at the controller, one GET per b
 | FlashCam 1 on | `http://CONTROLLER:8080/api/fire?space=flashcam1&look=on` |
 | Work light all | `http://CONTROLLER:8080/api/panic` (release: `/api/release`) |
 | Backing trim +5% | `http://CONTROLLER:8080/api/trim?space=greenscreen&group=backing&step=5` |
-| Hit: 49ers win | `http://CONTROLLER:8080/api/chase?space=main&chase=niners` |
-| Hit: Super Bowl | `http://CONTROLLER:8080/api/chase?space=main&chase=superbowl` |
-| Hit: Series win (loops) | `http://CONTROLLER:8080/api/chase?space=main&chase=series` |
-| Hit: Flash | `http://CONTROLLER:8080/api/chase?space=main&chase=flash` |
+| FX: 49ers FX | `http://CONTROLLER:8080/api/chase?space=main&chase=niners` |
+| FX: Super Bowl | `http://CONTROLLER:8080/api/chase?space=main&chase=superbowl` |
+| FX: Series (loops) | `http://CONTROLLER:8080/api/chase?space=main&chase=series` |
+| FX: Flash | `http://CONTROLLER:8080/api/chase?space=main&chase=flash` |
 | Stop hit | `http://CONTROLLER:8080/api/chase/stop?space=main` |
 
 The URLs are the same at every station, with that station's space ids (KFSN: `main` and `flashcam1`). `/api/chase` with no `space` uses the station's first space with hits. Add `&loop=1` to run any hit until stopped. For a button label that shows what's up, poll
-`http://CONTROLLER:8080/api/companion/main` (plain text such as `Night · ON AIR` or `Hit: Big win · 14s`), and
+`http://CONTROLLER:8080/api/companion/main` (plain text such as `Night · ON AIR` or `FX: Sports FX · 14s`), and
 `/api/companion-peer` for which copy leads. Companion's own RossTalk listener also works: map `CC page/row/col` under
 `triggers.cc`. Either copy answers these; the follower passes them to the leader.
 
 On the switcher, hits are `macro on STUDIO_A-HIT1` to `HIT4` and `macro on STUDIO_A-HITSTOP`, plus the built-in
-`CHASE main niners` and `STOPCHASE main`. Closure 5 fires 49ers win and closure 6 stops it (placeholder inputs).
+`CHASE main niners` and `STOPCHASE main`. Closure 5 fires 49ers FX and closure 6 stops it (placeholder inputs).
 
 ## Importing the Eos show
 
@@ -302,3 +302,18 @@ not inside the real viewers, which need a GPU browser.
 - User logins and permissions (a shared token only).
 - Failover tested on real nodes and switches (it is tested here between two processes on one machine), and each
   node's behaviour when both copies stop.
+
+## Panel v2
+
+`/` (also `rundown.html`) is the control-room panel: a rundown of cues, one per row, each a Studio talent look (it
+brings its set, as the Eos macros did) or a B-studio look the PCR calls on request. GO fires the NEXT row; Space is GO.
+Scenic overlays, effects and every B studio sit beside it. EDIT RUNDOWN adds, orders and removes rows and shows each
+row's playlist command (RossTalk `LOOK <space> <look>`, or `GET /api/fire?space=..&look=..`), so the playlist can fire
+the same cues. The rundown order is kept per panel in the browser for now.
+
+`deck.html` is the Stream Deck monitor for the PC beside a Stream Deck: what is live in the Studio and each B studio,
+and the Stream Deck XL key layout (8 x 4 per page) with each key's Companion URL in its tooltip.
+
+Behind the nav: SPACES (every B studio on one page), EDIT (levels, per-fixture parameters in DMX values, preview,
+record, update, delete, history and rollback), sACN (live output per universe, every address labelled from the patch),
+SETUP (read only) and LOG. The first panel is still at `legacy.html`.

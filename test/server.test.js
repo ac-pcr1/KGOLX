@@ -104,7 +104,7 @@ test('hits from Companion: fire, show the countdown, stop', async () => {
   assert.equal(r.ok, true);
   await sleep(200);
   const txt = await fetch(`${base}/api/companion/main`).then(r => r.text());
-  assert.match(txt, /^Hit: 49ers win · (19|20)s$/);
+  assert.match(txt, /^FX: 49ers FX · (19|20)s$/);
   const st = await get('/api/state');
   assert.deepEqual(st.spaces.find(x => x.id === 'main').hits.map(h => h.name), ['niners', 'warriors', 'disco', 'flash']);
   const stop = await get('/api/chase/stop?space=main');
