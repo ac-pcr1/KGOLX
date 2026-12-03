@@ -90,7 +90,8 @@ function render() {
   $('#role').className = `role ${pr && !pr.standalone ? pr.role : ''}`;
   $('#demoTag').hidden = !backend.demo;
   $('.cctAll').hidden = !state.spaces.some(x => x.cct); // only when some space has colour temperature control
-  const title = state.panel?.title || state.controller || 'KGOLX';
+  const title = state.panel?.title || state.product?.name || state.controller || 'Studio LX';
+  if (state.product?.colour) document.documentElement.style.setProperty('--brand', state.product.colour);
   if ($('#brand').textContent !== title) { $('#brand').textContent = title; document.title = `${title} · Director Panel${backend.demo ? ' (demo)' : ''}`; }
   $('#stationName').textContent = state.station?.name || '';
   const tabs = tabsNow();

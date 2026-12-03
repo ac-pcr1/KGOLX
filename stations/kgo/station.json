@@ -1,16 +1,22 @@
 {
-  "_about": "Levels are percent (0-100). Channel lists accept numbers and ranges like \"1-47/2\" (start-end/step). Universes: set \"universe\" on a space and every group uses it, or set \"u\" on a group to override. The Studio space (id main) comes from the Eos show through tools/eos-import.js and config/eos/kgo.map.json: universes 1 house dimmers, 2 talent, 3 set, 4 overflow (empty). Green Screen 5, Interview 6, Rooftop 7 and Flash 1 to 4 on 8 to 11 are still placeholders. No master colour temperature: KGO shoots at 5600 K.",
+  "_about": "Levels are percent (0-100). Channel lists accept numbers and ranges like \"1-47/2\" (start-end/step). Universes: set \"universe\" on a space and every group uses it, or set \"u\" on a group to override. The Studio space (id main) comes from the Eos show through tools/eos-import.js and eos.map.json (beside this file): universes 1 house dimmers, 2 talent, 3 set, 4 overflow (empty). Green Screen 5, Interview 6, Rooftop 7 and Flash 1 to 4 on 8 to 11 are still placeholders. No master colour temperature: KGO shoots at 5600 K.",
   "station": {
     "id": "kgo",
     "name": "KGO-TV ABC7 San Francisco"
   },
+  "product": {
+    "_about": "Name, colour and logo this station's copy shows on every page, in the browser tab, on the status page and in the Companion export. Change these, not the code.",
+    "name": "KGO LX",
+    "short": "KGO",
+    "colour": "#2d8cff",
+    "logo": "brand/logo.svg"
+  },
   "controller": {
-    "name": "KGOLX",
     "httpPort": 8080,
     "rosstalkPort": 7788,
     "closureUdpPort": 7789,
     "sacn": {
-      "sourceName": "KGOLX",
+      "sourceName": "KGO LX",
       "backupPriority": 140,
       "panicPriority": 200
     },
@@ -24,6 +30,7 @@
     }
   },
   "panel": {
+    "studio": "main",
     "_about": "Tabs on the director panel, in order. Each tab shows one space, or several on/off spaces as a grid. A space left out of every tab still gets a tab of its own at the end. Looks & history and Log are always added.",
     "tabs": [
       {
@@ -18291,7 +18298,7 @@
         "title": "KGO Studio 022024",
         "software": "3.3.4 Build 21  Fixture Library 3.3.0.233, 03.Nov.2025",
         "importedWith": "tools/eos-import.js",
-        "map": "config/eos/kgo.map.json"
+        "map": "eos.map.json"
       },
       "ltp": true,
       "sections": {
@@ -29571,7 +29578,7 @@
         }
       },
       "_placeholder": "Universe 5 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read.",
-      "_fixtures": "Fluotec StudioLED 450 HP (bicolor) and CineLight C200Q (full colour), per AC Dec 3. Draft profiles in config/fixtures/fluotec.json; patch and DMX modes not known yet, so channels here are still placeholders."
+      "_fixtures": "Fluotec StudioLED 450 HP (bicolor) and CineLight C200Q (full colour), per AC Dec 3. Draft profiles in the core fixture library (config/fixtures/fluotec.json); patch and DMX modes not known yet, so channels here are still placeholders."
     },
     {
       "id": "interview",

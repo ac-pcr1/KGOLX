@@ -1,4 +1,4 @@
-// KGOLX key map for the Elgato Stream Deck Studio (1RU, 32 LCD keys in two rows of 16, one push dial at each end),
+// Key map for the Elgato Stream Deck Studio (1RU, 32 LCD keys in two rows of 16, one push dial at each end),
 // driven by Bitfocus Companion. One map feeds both the Stream Deck monitor page and tools/companion-map.js,
 // so the monitor and the Companion page export never drift apart.
 // Plain script: sets globalThis.LXDeckMap (browser and Node).
@@ -7,7 +7,7 @@
   const PAGE_KEY = COLS - 1;           // top row, far right: flips between STUDIO and B STUDIOS
   const AIR_KEY = KEYS - 2, BO_KEY = KEYS - 1; // bottom row, far right: AIR, BLACK OUT (always the same place)
   const qs = o => Object.entries(o).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
-  const studioOf = st => st.spaces.find(s => s.id === 'main') || st.spaces[0];
+  const studioOf = st => st.spaces.find(s => s.id === st.panel?.studio) || st.spaces[0]; // the station profile's panel.studio
   const label = (S, n) => S.looks.find(l => l.name === n)?.label || n;
   const isLive = (S, n) => S.stack?.length ? S.stack.includes(n) : S.look === n;
 

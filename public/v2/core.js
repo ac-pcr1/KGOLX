@@ -1,4 +1,4 @@
-// KGOLX panel v2: shared shell for every Studio design.
+// Panel v2: shared shell for every Studio design.
 // The Studio control page is the main page (it goes into the control rooms), with a view switch:
 // TILES (default), RUNDOWN, STREAM DECK, all over the same live state; each panel remembers its view.
 // Operators see Studio, B Studios and Log. Edit, Patch, Groups, Palettes, sACN and Setup are for the programmer:
@@ -58,7 +58,7 @@
     view: document.body?.dataset.view || store.get('lx2.view') || 'touch',
     designs: {},
     prog: { entry: progEntry, key: progEntry ? session.get('lx2.prog') : null, ok: !!(backend.demo && progEntry) },
-    get studio() { return lx.state?.spaces.find(s => s.id === 'main') || lx.state?.spaces[0]; },
+    get studio() { return lx.state?.spaces.find(s => s.id === lx.state?.panel?.studio) || lx.state?.spaces[0]; },
     space: id => lx.state?.spaces.find(s => s.id === id),
     label(S, name) { return S?.looks.find(l => l.name === name)?.label || name; },
   };
@@ -125,11 +125,15 @@
   };
   let built = false;
   function build() {
-    const title = lx.state?.panel?.title || lx.state?.controller || 'KGOLX';
+    // Name, colour and logo come from the station profile; nothing here names a station.
+    const prod = lx.state?.product || {};
+    const title = lx.state?.panel?.title || prod.name || lx.state?.controller || 'Studio LX';
+    if (prod.colour) document.documentElement.style.setProperty('--brand', prod.colour);
+    document.title = `${title} · ${lx.prog.entry ? 'Setup' : 'Studio'}${backend.demo ? ' (demo)' : ''}`;
     const nav = lx.prog.ok ? PROG_NAV : NAV;
     document.body.replaceChildren(
       h('div', { id: 'top' },
-        h('span', { class: 'brand' }, title),
+        h('span', { class: 'brand', title }, prod.logo ? h('img', { class: 'logo', src: prod.logo, alt: title }) : title), // the logo carries the name
         h('span', { class: 'stn' }, lx.state?.station?.name || ''),
         h('nav', { id: 'nav' }, nav.map(([id, l]) => h('button', { 'data-p': id, onclick: () => go(id) }, l)),
           backend.demo ? null : h('a', { class: 'navlink', href: '/status', target: '_blank', title: 'Read-only status: sACN sources and priorities, which copy leads, inputs, tally and what each trigger fired' }, 'STATUS'),

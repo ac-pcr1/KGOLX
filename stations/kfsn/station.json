@@ -4,13 +4,27 @@
     "id": "kfsn",
     "name": "KFSN ABC30 Fresno"
   },
+  "product": {
+    "name": "KFSN LX",
+    "short": "KFSN",
+    "colour": "#f0b429",
+    "logo": "brand/logo.svg"
+  },
+  "_site": {
+    "_about": "What is known about the KFSN studio, from public coverage (NewscastStudio and abc30.com, Oct 2022). Notes only: nothing here drives the controller.",
+    "studio": "Studio B, set debuted Oct 28 2022",
+    "set": "Curved set designed by Devlin Design Group, built by Unit 11",
+    "lighting": "Lit by Bill Holshevnikoff with Brightline fixtures",
+    "video": "Four LED walls, including a 20 ft panoramic wall",
+    "cameras": "Ross CamBots",
+    "pending": "Fixture models, DMX modes, data runs and the console are pending AC's site visit (week of Dec 8). The Brightline fixtures may be replaced, so the patch here is a placeholder until then."
+  },
   "controller": {
-    "name": "KFSNLX",
     "httpPort": 8080,
     "rosstalkPort": 7788,
     "closureUdpPort": 7789,
     "sacn": {
-      "sourceName": "KFSNLX",
+      "sourceName": "KFSN LX",
       "backupPriority": 140,
       "panicPriority": 200
     },
@@ -23,6 +37,7 @@
     }
   },
   "panel": {
+    "studio": "main",
     "tabs": [
       {
         "id": "main",

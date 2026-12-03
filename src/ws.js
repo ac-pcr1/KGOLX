@@ -1,5 +1,5 @@
 // Minimal WebSocket server (RFC 6455), text frames only, no dependencies.
-// Used for the live levels feed that KGO 3D and the director panel subscribe to.
+// Used for the live levels feed that the 3D viewers and the director panel subscribe to.
 import crypto from 'node:crypto';
 
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';

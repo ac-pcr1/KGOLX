@@ -1,16 +1,16 @@
-/* KGOLX fixture decoder: turns the controller's live DMX into each fixture's intensity and colour, by Eos channel.
+/* Fixture decoder: turns the controller's live DMX into each fixture's intensity and colour, by Eos channel.
 
    Use it with the WebSocket feed: send {type: "subscribe", patch: true}. The controller answers with one `patch`
    message (each space's fixtures, fixture types and groups) and from then on puts the raw universes in every `levels`
    message. Then:
 
-     const lx = KGOLXFixtures.create(patchMsg);          // once, from the `patch` message
+     const lx = LXFixtures.create(patchMsg);               // once, from the `patch` message
      const st = lx.decode(levelsMsg.universes);          // every `levels` message
      st.main['101']  // -> {intens: 85, red: 100, green: 92.5, blue: 80, cct: ...}  (percent; cct in kelvin; hue 0-360)
 
-   The shape matches the Eos export the KGO 3D Studio 1 cue player already reads (intens, red, green, blue, white,
-   hue, sat, cct), so live levels can go straight into it. Works in the browser (window.KGOLXFixtures) and in Node
-   (module.exports). Read only: it never sends anything.
+   The shape matches the Eos export the 3D viewers' cue player already reads (intens, red, green, blue, white,
+   hue, sat, cct), so live levels can go straight into it. Works in the browser (window.LXFixtures, also still
+   window.KGOLXFixtures for viewers written before the rename) and in Node (module.exports). Read only: it never sends anything.
 
    How a fixture is read: its patch row is [channel, type, universe, address, label]; the type lists its parameters as
    [name, offset (1-based), bytes (1 or 2), category]. Intensity is the highest Intens* parameter; a fixture with no
@@ -19,7 +19,7 @@
    as 2700 K to 6500 K and cool/warm white mixes as 3200 K to 5600 K unless `ctRange` says otherwise per model. */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
-  else root.KGOLXFixtures = factory();
+  else root.LXFixtures = root.KGOLXFixtures = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   const KEY = [
     [/^intens/i, 'intens'], [/^red$/i, 'red'], [/^green$/i, 'green'], [/^blue$/i, 'blue'], [/^white$/i, 'white'],

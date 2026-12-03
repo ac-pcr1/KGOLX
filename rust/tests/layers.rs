@@ -1,8 +1,8 @@
 //! The layered Studio, preview and delete-look tests from test/layers.test.js.
 mod common;
 use common::*;
-use kgolx::config::LookDef;
-use kgolx::engine::Opts;
+use studio_lx::config::LookDef;
+use studio_lx::engine::Opts;
 use serde_json::{json, Value};
 
 fn layers() -> Value {
@@ -131,7 +131,7 @@ fn shared_rundown_go_fires_next_and_moves_on() {
     assert_eq!(t.e.rundown_go(None, &Opts::new("panel")).unwrap()["refused"], json!("on-air lockout"));
     assert_eq!(rd(&t)["next"], json!(1));
     let tr = t.triggers();
-    let r = kgolx::triggers::handle_rosstalk(&mut t.e, &tr, "RUNDOWN GO", "pcr").unwrap().unwrap();
+    let r = studio_lx::triggers::handle_rosstalk(&mut t.e, &tr, "RUNDOWN GO", "pcr").unwrap().unwrap();
     assert_eq!(r["ok"], json!(true));
     assert_eq!(space(&t)["look"], json!("atg")); assert_eq!(rd(&t)["next"], json!(0));
     assert_eq!(t.e.rundown_cue(None, -1.0).unwrap()["next"], json!(2));
@@ -177,7 +177,7 @@ fn stack_and_preview_travel_in_the_snapshot() {
 
 // ---- work lights default to off (test/worklights.test.js) ----
 fn kgo() -> Value {
-    let p = format!("{}/../config/stations/kgo.json", env!("CARGO_MANIFEST_DIR"));
+    let p = format!("{}/../stations/kgo/station.json", env!("CARGO_MANIFEST_DIR"));
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 fn wl(t: &T) -> Vec<u8> { [17, 33, 330].iter().map(|c| t.ch(1, *c)).collect() }

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Engine } from '../src/engine.js';
+import { loadStations } from '../src/stations.js';
 import '../public/v2/deckmap.js';
 
 const M = globalThis.LXDeckMap;
@@ -16,10 +17,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const base = (args.find(a => a.startsWith('--base=')) || '--base=http://CONTROLLER:8080').slice(7).replace(/\/$/, '');
 const want = args.find(a => !a.startsWith('--'));
-const stations = fs.readdirSync(path.join(ROOT, 'config/stations')).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).filter(id => !want || id === want);
+const stations = loadStations(ROOT, want);
 fs.mkdirSync(path.join(ROOT, 'dist'), { recursive: true });
-for (const id of stations) {
-  const config = JSON.parse(fs.readFileSync(path.join(ROOT, `config/stations/${id}.json`), 'utf8'));
+for (const { id, config } of stations) {
   const st = new Engine(config, {}).state();
   const pages = M.deckPages(st, base).map((p, n) => ({ page: n + 1, name: p.name,
     keys: p.keys.map((k, i) => k && { row: Math.floor(i / M.COLS) + 1, column: i % M.COLS + 1, label: k.label.toUpperCase(), kind: k.kind, action: k.url ? { type: 'http-get', url: k.url } : { type: 'page', to: k.act.to },
@@ -34,9 +34,9 @@ for (const id of stations) {
   const dials = M.dialUrls(base).map(d => ({ dial: d.side, id: d.id, label: d.label, turn: d.turn, push: d.push, rotateLeft: d.left, rotateRight: d.right, pushUrl: d.pushUrl, text: d.feedback }));
   const feedback = { how: 'Generic HTTP: one GET with polling (250 to 500 ms) of the vars URL into JSON custom variables, or one polled GET per key on its tally URL. Then an internal "Variable: check value" feedback per key, equal to 1, sets the live colour.',
     vars: `${base}/api/companion/vars`, variables: Object.keys(M.companionVars(st)), liveColour: 'green on black for a live look, red for ON AIR, amber for an effect' };
-  const doc = { device: 'Elgato Stream Deck Studio (1RU, 2 x 16 keys, 2 push dials)', station: st.station, controller: base, feedback, pages, dials };
+  const doc = { device: 'Elgato Stream Deck Studio (1RU, 2 x 16 keys, 2 push dials)', product: st.product.name, station: st.station, controller: base, feedback, pages, dials };
   fs.writeFileSync(path.join(ROOT, 'dist', `companion-${id}.json`), JSON.stringify(doc, null, 2));
-  const md = [`# Companion map: ${st.station.name}`, '', `Stream Deck Studio, 1RU: two rows of 16 keys, a push dial at each end. Controller: \`${base}\`.`,
+  const md = [`# Companion map: ${st.product.name}, ${st.station.name}`, '', `Stream Deck Studio, 1RU: two rows of 16 keys, a push dial at each end. Controller: \`${base}\`.`,
     'Each key is a Generic HTTP GET. Text feedback for a space: `/api/companion/<space>`.', '',
     '## Feedback: keys lit by what is live', '', `Keys light from the controller, not the last press, so a look fired from the switcher, a closure or the panel lights its key too. Poll \`${feedback.vars}\` (Generic HTTP, JSON into custom variables) every 250 to 500 ms, or each key's tally URL below, and add a "Variable: check value = 1" feedback per key: ${feedback.liveColour}.`, '',
     '## Dials', '', '| Dial | Turn | Push | Rotate left | Rotate right | Push URL | Text |', '|---|---|---|---|---|---|---|',

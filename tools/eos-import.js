@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Eos ASCII show importer for KGOLX.
+// Eos ASCII show importer.
 //
 // Reads an ETC Eos "USITT ASCII" export (File > Export > ASCII on the console) and a small map file that
-// says which cue becomes which KGOLX look and which effect becomes which hit, then rewrites one space of a
+// says which cue becomes which controller look and which effect becomes which hit, then rewrites one space of a
 // station file with the real patch, groups, looks and chases. Rerun it whenever the show changes:
 //
 //   node tools/eos-import.js <show.asc>                    dry run: prints what it would change
 //   node tools/eos-import.js <show.asc> --write            writes the station file and the report
-//   node tools/eos-import.js <show.asc> --map config/eos/kgo.map.json --write
+//   node tools/eos-import.js <show.asc> --map stations/<id>/eos.map.json --write
 //
 // The map file (config/eos/<station>.map.json) is the part people edit. The report
 // (config/eos/<station>.report.md) lists every labelled cue, the cues whose label doesn't say which
@@ -23,6 +23,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseChannels as parseSpec } from '../src/engine.js';
+import { stationFile, stationDir, defaultStation } from '../src/stations.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const round1 = x => Math.round(x * 10) / 10;
@@ -360,7 +361,7 @@ export function buildSpace(show, map, prevSpace = {}) {
   }
   for (const u of Object.keys(map.universes || {})) if (!used.has(Number(u))) report.notes.push(`Universe ${u} (${map.universes[u]}) has nothing patched in the show.`);
 
-  // Groups: each Eos group becomes one KGOLX group per universe it touches, holding the addresses that
+  // Groups: each Eos group becomes one controller group per universe it touches, holding the addresses that
   // carry light (intensity, or the colour emitters of a virtual-intensity fixture).
   const groups = {};
   const byChan = new Map();
@@ -470,7 +471,7 @@ export function buildSpace(show, map, prevSpace = {}) {
   if (noProfile.length) report.notes.push(`${noProfile.length} patched channels have no fixture profile in the export and were left out: ${noProfile.slice(0, 30).join(', ')}${noProfile.length > 30 ? ' …' : ''}`);
   report.fixtures = { types: Object.keys(fixtureTypes).length, fixtures: fixtures.length, multiParam: fixtures.filter(f => fixtureTypes[f[1]].params.length > 1).length, noProfile: noProfile.length };
 
-  // Work lights: the map's workLights.group names the KGOLX group (from the Eos work light group). With
+  // Work lights: the map's workLights.group names the controller group (from the Eos work light group). With
   // inLooks "off" the controller holds that group at zero in every look but the work look, so the looks keep
   // the levels Eos recorded and this report lists the cues that had work lights up, to fix on the console.
   report.workLights = [];
@@ -488,7 +489,7 @@ export function buildSpace(show, map, prevSpace = {}) {
     }
   }
   // Palettes: Eos intensity, colour and preset palettes, with their values per fixture (or per fixture type for
-  // by-type palettes), so the Setup screen and looks can use them. Focus and beam palettes are left out: KGO has no
+  // by-type palettes), so the Setup screen and looks can use them. Focus and beam palettes are left out: the studios have no
   // moving lights. Values become percent; Eos intensity (parameter 1) becomes the palette's level.
   const palettes = {};
   const inSpace = new Map(fixtures.map(f => [String(f[0]), f]));
@@ -616,19 +617,19 @@ export function reportMarkdown(show, report, map) {
   for (const [k, n] of Object.entries(report.patch.rows).sort()) { const [u, m] = k.split('\t'); L.push(`| ${u} | ${m} | ${n} |`); }
   L.push('', `${report.patch.unpatched} channels are in the show with no DMX address and were left out.`);
   if (report.patch.proportionZero.length) L.push(`Channel ${report.patch.proportionZero.join(', ')} is patched at 0% proportion in Eos, so it stays dark here too.`);
-  if (report.patch.curves) L.push(`${report.patch.curves} fixtures use a dimmer curve in Eos; KGOLX sends the linear level.`);
+  if (report.patch.curves) L.push(`${report.patch.curves} fixtures use a dimmer curve in Eos; the controller sends the linear level.`);
   for (const n of report.notes) L.push(n);
   const asks = [...report.looks.filter(l => l.ask).map(l => `${l.name}: ${l.ask}`), ...(map.questions || [])];
   if (asks.length) { L.push('', '## To check', ''); for (const a of asks) L.push(`- ${a}`); }
-  L.push('', '## Looks imported', '', 'A look made of two cues is layered the way the Eos faders are: the second cue takes the channels its list holds.', '', '| KGOLX look | Eos cue (list/cue) | Eos label | Addresses lit | Why |', '|---|---|---|---|---|');
+  L.push('', '## Looks imported', '', 'A look made of two cues is layered the way the Eos faders are: the second cue takes the channels its list holds.', '', '| controller look | Eos cue (list/cue) | Eos label | Addresses lit | Why |', '|---|---|---|---|---|');
   for (const l of report.looks) L.push(`| ${l.name} | ${l.cue} | ${l.eosLabel || '(none)'} | ${l.count} | ${l.why} |`);
   if (report.workLights?.length) {
-    L.push('', '## Work lights up in Eos cues', '', `KGOLX holds work lights off in every look but the work look (map workLights.inLooks "${map.workLights?.inLooks || 'off'}"). These cues have them up in the show file. The levels are kept as recorded; take them out on the console if they shouldn't be there.`, '', '| KGOLX look | Eos cue | Work lights up |', '|---|---|---|');
+    L.push('', '## Work lights up in Eos cues', '', `The controller holds work lights off in every look but the work look (map workLights.inLooks "${map.workLights?.inLooks || 'off'}"). These cues have them up in the show file. The levels are kept as recorded; take them out on the console if they shouldn't be there.`, '', '| controller look | Eos cue | Work lights up |', '|---|---|---|');
     for (const w of report.workLights) L.push(`| ${w.name} | ${w.cue} | ${w.up.map(u => `${u.label || u.addr} @ ${u.pct}%`).join(', ')} |`);
   }
-  L.push('', '## Hits imported', '', '| KGOLX hit | Label | Steps | From |', '|---|---|---|---|');
+  L.push('', '## Hits imported', '', '| controller hit | Label | Steps | From |', '|---|---|---|---|');
   for (const h of report.hits) L.push(`| ${h.name} | ${h.label} | ${h.steps} | ${h.from} |`);
-  L.push('', '## Groups', '', '| Eos group | Label | KGOLX group |', '|---|---|---|');
+  L.push('', '## Groups', '', '| Eos group | Label | controller group |', '|---|---|---|');
   for (const g of report.groups) L.push(`| ${g.id} | ${g.label} | ${g.names.join(', ')} |`);
   L.push('', '## Labelled cues not mapped to a look', '', 'Name any of these in the map file (looks: {"name": {"cue": "list/cue"}}) to bring it in.', '', '| Cue (list/cue) | List | Label | Note |', '|---|---|---|---|');
   for (const u of report.unclear) L.push(`| ${u.id} | ${u.list} | ${u.label} | ${u.dark ? 'dark in the export' : ''} |`);
@@ -642,8 +643,10 @@ export function reportMarkdown(show, report, map) {
 
 export function importShow({ showPath, mapPath, stationPath }) {
   const map = JSON.parse(fs.readFileSync(mapPath, 'utf8'));
-  map._path = path.relative(ROOT, mapPath);
-  const station = JSON.parse(fs.readFileSync(stationPath || path.join(ROOT, 'config/stations', `${map.station}.json`), 'utf8'));
+  stationPath ||= stationFile(ROOT, map.station);
+  // The station profile names its map relative to its own folder, so a station folder can move or be forked.
+  map._path = path.relative(path.dirname(stationPath), mapPath).split(path.sep).join('/');
+  const station = JSON.parse(fs.readFileSync(stationPath, 'utf8'));
   const show = parseShow(fs.readFileSync(showPath, 'utf8'));
   const idx = station.spaces.findIndex(s => s.id === map.space);
   if (idx < 0) throw new Error(`No space "${map.space}" in the station file`);
@@ -668,18 +671,20 @@ function main(argv) {
   const showPath = args.find(a => !a.startsWith('--') && !args[args.indexOf(a) - 1]?.match(/^--(map|station)$/));
   const opt = n => { const i = args.indexOf(`--${n}`); return i >= 0 ? args[i + 1] : null; };
   if (!showPath) {
-    console.error('Usage: node tools/eos-import.js <show.asc> [--map config/eos/kgo.map.json] [--station file.json] [--write]');
+    console.error('Usage: node tools/eos-import.js <show.asc> [--map stations/<id>/eos.map.json] [--station stations/<id>/station.json] [--write]');
     return 2;
   }
-  const mapPath = path.resolve(opt('map') || path.join(ROOT, 'config/eos/kgo.map.json'));
+  const dflt = defaultStation(ROOT);
+  const mapPath = path.resolve(opt('map') || (dflt ? path.join(stationDir(ROOT, dflt), 'eos.map.json') : 'eos.map.json'));
   const { station, show, space, report, map } = importShow({ showPath, mapPath, stationPath: opt('station') });
-  const stationPath = opt('station') || path.join(ROOT, 'config/stations', `${map.station}.json`);
-  const reportPath = path.join(path.dirname(mapPath), `${map.station}.report.md`);
+  const stationPath = opt('station') || stationFile(ROOT, map.station);
+  // The report lists the show's patch and cue labels, so it stays beside the map and out of git.
+  const reportPath = path.join(path.dirname(mapPath), 'eos.report.md');
   console.log(`${show.title}: ${Object.keys(show.patch).length} patched channels, ${Object.keys(show.lists).length} cue lists, ${Object.values(show.lists).reduce((n, l) => n + l.cues.length, 0)} cues, ${Object.keys(show.effects).length} effects.`);
   console.log(`Space "${map.space}": universes ${Object.keys(space.universes).join(', ')}; ${Object.keys(space.groups).length} groups; looks ${Object.keys(space.looks).join(', ')}; hits ${space.hits.join(', ')}.`);
   console.log(`${report.unclear.length} labelled cues not mapped (see the report).`);
   if (report.palettes && Object.keys(report.palettes).length) console.log(`Palettes: ${Object.entries(report.palettes).map(([k, n]) => `${n} ${k.toUpperCase()}`).join(', ')} (focus and beam palettes left out).`);
-  if (report.workLights.length) console.log(`Work lights up in ${report.workLights.length} cue${report.workLights.length > 1 ? 's' : ''} (held off by KGOLX, levels kept; see the report): ${report.workLights.map(w => w.name).join(', ')}.`);
+  if (report.workLights.length) console.log(`Work lights up in ${report.workLights.length} cue${report.workLights.length > 1 ? 's' : ''} (held off by the controller, levels kept; see the report): ${report.workLights.map(w => w.name).join(', ')}.`);
   if (report.warnings.length) console.log(`Warnings: ${report.warnings.join('; ')}`);
   if (args.includes('--write')) {
     fs.writeFileSync(stationPath, JSON.stringify(station, null, 2) + '\n');

@@ -15,6 +15,7 @@ import { TslOut, umdFor } from './tsl.js';
 import { loadProfileLibrary } from './profiles.js';
 import { PeerNode } from './peer.js';
 import { simulationStart, defaultHitSpace } from './station.js';
+import { stationIds, defaultStation, stationDir, stationFile, dataDirFor, brandFile } from './stations.js';
 import '../public/v2/deckmap.js';
 const { dialStep, dialText } = globalThis.LXDeckMap;
 
@@ -26,22 +27,23 @@ const args = Object.fromEntries(process.argv.slice(2).map(a => {
   const m = a.match(/^--([^=]+)(?:=(.*))?$/);
   return m ? [m[1], m[2] ?? true] : [a, true];
 }));
-// A station file holds everything station-specific: --station=kgo reads config/stations/kgo.json.
-// --config=path reads any file instead.
-const stationArg = typeof args.station === 'string' ? args.station : process.env.LX_STATION || 'kgo';
-if (!/^[a-z0-9_-]+$/i.test(stationArg)) { console.error(`Bad --station name: ${stationArg}`); process.exit(2); }
-const configPath = path.resolve(typeof args.config === 'string' ? args.config : path.join(ROOT, 'config/stations', `${stationArg.toLowerCase()}.json`));
+// A station keeps everything of its own in stations/<id>/ (see src/stations.js): --station=<id> reads
+// stations/<id>/station.json. With no --station: LX_STATION, then stations/default. --config=path reads any file.
+const stationArg = typeof args.station === 'string' ? args.station : defaultStation(ROOT);
+if (!stationArg && typeof args.config !== 'string') { console.error(`Say which station to run: --station=<id> (stations here: ${stationIds(ROOT).join(', ') || 'none'}), or put its id in stations/default`); process.exit(2); }
+if (stationArg && !/^[a-z0-9_-]+$/i.test(stationArg)) { console.error(`Bad --station name: ${stationArg}`); process.exit(2); }
+const configPath = path.resolve(typeof args.config === 'string' ? args.config : stationFile(ROOT, stationArg));
 let config;
 try { config = JSON.parse(fs.readFileSync(configPath, 'utf8')); }
-catch (e) {
-  const have = (() => { try { return fs.readdirSync(path.join(ROOT, 'config/stations')).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).join(', '); } catch { return 'none'; } })();
-  console.error(`Cannot read station file ${configPath}: ${e.message}\nStations here: ${have}`); process.exit(2);
-}
+catch (e) { console.error(`Cannot read station file ${configPath}: ${e.message}\nStations here: ${stationIds(ROOT).join(', ') || 'none'}`); process.exit(2); }
 const ctl = config.controller || {};
-const stationId = config.station?.id || stationArg.toLowerCase();
+const stationId = config.station?.id || (stationArg || 'default').toLowerCase();
+// The station's own folder: its logo and fixture profiles. A --config file outside stations/ uses its own folder.
+const stationHome = path.basename(configPath) === 'station.json' ? path.dirname(configPath) : (stationArg ? stationDir(ROOT, stationArg) : path.dirname(configPath));
 // Each station keeps its own saved looks, log and state, so two stations can share a machine for testing.
-const dataDir = path.resolve(typeof args.data === 'string' ? args.data : path.join(ROOT, 'data', stationId));
+const dataDir = path.resolve(typeof args.data === 'string' ? args.data : dataDirFor(ROOT, stationId));
 fs.mkdirSync(dataDir, { recursive: true });
+const logoFile = brandFile(stationHome, config.product?.logo);
 const looksFile = path.join(dataDir, 'looks.json');
 const logFile = path.join(dataDir, 'events.log');
 const stateFile = path.join(dataDir, 'state.json');
@@ -84,7 +86,7 @@ let looksState = {};
 try { looksState = JSON.parse(fs.readFileSync(looksFile, 'utf8')); } catch {}
 let rigState = {};
 try { rigState = JSON.parse(fs.readFileSync(rigFile, 'utf8')); } catch {}
-const library = loadProfileLibrary(path.join(ROOT, 'config/fixtures'));
+const library = { ...loadProfileLibrary(path.join(ROOT, 'config/fixtures')), ...loadProfileLibrary(path.join(stationHome, 'fixtures'), path.relative(ROOT, path.join(stationHome, 'fixtures')).split(path.sep).join('/')) };
 const recent = [];
 let hub;
 let stateDirty = true, lastLevels = 0, lastState = 0, lastSacnForce = 0;
@@ -93,6 +95,7 @@ try { persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
 let engine;
 try { engine = new Engine(config, {
   outputRole: peerUrl ? 'syncing' : 'leader',
+  logoUrl: logoFile ? '/brand/logo' : null,
   looksState,
   rigState,
   library,
@@ -129,7 +132,7 @@ const allUniverses = [...new Set([...engine.spaces.values()].flatMap(S => S.univ
 let sender = null, receiver = null;
 if (!args['no-sacn']) {
   sender = new SacnSender({
-    sourceName: `${(ctl.sacn?.sourceName || 'LX').replace(/-Primary$/, '')}-${nodeName}`,
+    sourceName: `${(ctl.sacn?.sourceName || engine.product.name).replace(/-Primary$/, '')}-${nodeName}`,
     unicast: typeof args.unicast === 'string' ? args.unicast : null,
     iface: typeof args.iface === 'string' ? args.iface : undefined,
   });
@@ -221,7 +224,7 @@ hub = new WsHub({
 });
 function hello() {
   return {
-    type: 'hello', protocol: 1, controller: ctl.name, station: engine.station, version: VERSION, role: peer.role, node: nodeName,
+    type: 'hello', protocol: 1, controller: engine.product.name, product: engine.product, station: engine.station, version: VERSION, role: peer.role, node: nodeName,
     spaces: config.spaces.map(s => ({ id: s.id, name: s.name, kind: s.kind, groups: Object.fromEntries(Object.entries(engine.spaces.get(s.id).groups).map(([g, d]) => [g, { u: d.u, ch: d.ch }])), cct: s.cct || null })),
     universes: allUniverses,
   };
@@ -285,7 +288,7 @@ setInterval(() => {
 }, 25);
 
 // ---------- HTTP ----------
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp' };
 function send(res, code, body, type = 'application/json') {
   res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
   res.end(type === 'application/json' ? JSON.stringify(body) : body);
@@ -322,7 +325,7 @@ route('GET', '/api/status', async (q) => {
   const st = engine.state(), out = engine.outputs(), seen = receiver ? receiver.seen() : [], ps = peer.status();
   const pri = engine.universePriorities();
   const universes = Object.keys(pri).map(Number).sort((a, b) => a - b).map(u => {
-    const mine = out[u] ? { source: sender?.sourceName || `LX-${nodeName}`, priority: out[u].priority, me: true } : null;
+    const mine = out[u] ? { source: sender?.sourceName || `${engine.product.name}-${nodeName}`, priority: out[u].priority, me: true } : null;
     const others = seen.filter(x => x.universes.includes(u)).map(x => ({ source: x.sourceName, priority: x.priority }));
     const all = [mine, ...others].filter(Boolean);
     const top = all.length ? Math.max(...all.map(x => x.priority)) : null;
@@ -529,6 +532,10 @@ const server = http.createServer(async (req, res) => {
     let p = url.pathname === '/' ? '/index.html' : url.pathname;
     if (p === '/monitor') p = '/monitor.html';
     if (p === '/status') p = '/status.html'; // read-only status for anyone in the control room
+    if (p === '/brand/logo') { // the station's logo, from its profile
+      if (!logoFile) return send(res, 404, 'No logo', 'text/plain');
+      return fs.readFile(logoFile, (err, data) => err ? send(res, 404, 'Not found', 'text/plain') : send(res, 200, data, MIME[path.extname(logoFile).toLowerCase()] || 'application/octet-stream'));
+    }
     if (p === '/setup/') { res.writeHead(302, { location: '/setup' }); return res.end(); }
     if (p === '/setup') p = '/index.html'; // the programmer's entry: same panel, opens on the unlock page
     const file = path.join(ROOT, 'public', path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
@@ -545,7 +552,7 @@ const server = http.createServer(async (req, res) => {
 });
 hub.attach(server);
 server.listen(httpPort, bindHost, () => {
-  console.log(`${ctl.name || 'Lighting controller'} ${VERSION}, station ${engine.station.name} (${path.relative(ROOT, configPath)}), copy ${nodeName}${peerUrl ? `, peer ${peerUrl}` : ', no peer'}`);
+  console.log(`${engine.product.name} ${VERSION}, station ${engine.station.name} (${path.relative(ROOT, configPath)}), copy ${nodeName}${peerUrl ? `, peer ${peerUrl}` : ', no peer'}`);
   console.log(`  Director panel   http://localhost:${httpPort}/`);
   console.log(`  Output monitor   http://localhost:${httpPort}/monitor`);
   console.log(`  Status           http://localhost:${httpPort}/status`);

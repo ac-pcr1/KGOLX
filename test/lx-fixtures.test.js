@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 // a classic browser script: load it the way a page does
-const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(new URL('../public/lx-fixtures.js', import.meta.url), 'utf8'))(root, undefined); return root.KGOLXFixtures; })();
+const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(new URL('../public/lx-fixtures.js', import.meta.url), 'utf8'))(root, undefined); return root.LXFixtures; })();
 
 const patch = { spaces: { main: {
   fixtures: [[1, 'dim', 1, 1, 'Key'], [2, 'rgb', 1, 2, 'Cyc'], [3, 'cwww', 1, 5, 'Panel'], [4, 'hsi', 1, 7, 'Lustr'], [5, 'ct', 1, 14, 'Bicolor'], [6, 'none', 1, 20, 'Fan']],

@@ -1,4 +1,4 @@
-//! A station file (config/stations/<id>.json), shared with the Node version. Unknown keys (notes like "_about") are ignored.
+//! A station file (stations/<id>/station.json), shared with the Node version. Unknown keys (notes like "_about") are ignored.
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -1,4 +1,4 @@
-/* KGOLX panel v2: shared console styling. Each design adds its own block, keyed on body[data-design]. */
+/* Panel v2: shared console styling. Each design adds its own block, keyed on body[data-design]. */
 :root{--bg:#0b0d10;--p1:#14181d;--p2:#1c2229;--p3:#27303a;--ln:#2e3842;--tx:#e6ebf0;--dim:#8b97a3;--mut:#5d6873;
   --live:#2fd27a;--next:#f0b429;--air:#ff3b30;--hit:#a26bff;--sel:#2d8cff;--warn:#ff9f0a;
   --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace;--sans:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
@@ -16,7 +16,8 @@ input[type=range]{padding:0;accent-color:var(--sel)}
 .dim{color:var(--dim)} .mut{color:var(--mut)}
 /* top bar */
 #top{display:flex;align-items:center;gap:14px;height:48px;padding:0 12px;background:#07090b;border-bottom:1px solid var(--ln)}
-#top .brand{font:600 15px var(--mono);letter-spacing:.08em}
+#top .brand{font:600 15px var(--mono);letter-spacing:.08em;color:var(--brand,var(--tx));display:flex;align-items:center;gap:8px}
+#top .brand .logo{height:22px;width:auto;display:block}
 #top .stn{color:var(--dim);font:12px var(--mono)}
 #nav{display:flex;gap:2px;margin-left:12px}
 #nav button{background:none;border:0;border-bottom:2px solid transparent;border-radius:0;padding:14px 12px 12px;font:600 12px var(--mono);letter-spacing:.08em;color:var(--dim)}

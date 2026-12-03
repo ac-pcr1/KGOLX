@@ -6,14 +6,14 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_kgolx");
+const BIN: &str = env!("CARGO_BIN_EXE_studio-lx");
 fn root() -> String { format!("{}/..", env!("CARGO_MANIFEST_DIR")) }
 
 struct Proc(Child);
 impl Drop for Proc { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
 
 fn tmpdir(tag: &str) -> String {
-    let d = std::env::temp_dir().join(format!("kgolx-{}-{}-{}", tag, std::process::id(), Instant::now().elapsed().as_nanos()));
+    let d = std::env::temp_dir().join(format!("studio-lx-{}-{}-{}", tag, std::process::id(), Instant::now().elapsed().as_nanos()));
     std::fs::create_dir_all(&d).unwrap();
     d.display().to_string()
 }
@@ -90,7 +90,7 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     let mut child = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--sim".into()]);
     let mut first = String::new();
     BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut first).unwrap();
-    assert!(first.starts_with("KFSNLX ") && first.contains("station KFSN ABC30 Fresno"), "{}", first);
+    assert!(first.starts_with("KFSN LX ") && first.contains("station KFSN ABC30 Fresno"), "{}", first);
     wait_up(p);
     let st = get(p, "/api/state");
     assert_eq!(st["station"]["id"], "kfsn");
@@ -134,7 +134,7 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     // the panel's files are served
     assert!(get_text(p, "/").contains("<html"));
     assert!(get_text(p, "/app.js").len() > 1000);
-    assert_eq!(http(p, "GET", "/../config/stations/kgo.json", None).0, 403);
+    assert_eq!(http(p, "GET", "/../stations/kgo/station.json", None).0, 403);
     sleep(300);
     assert!(std::path::Path::new(&dir).join("events.log").exists());
 }
@@ -262,8 +262,11 @@ fn setup_and_look_editing_unlock_with_the_programmer_pin() {
     assert_eq!(r["ok"], false);
     assert!(r["message"].as_str().unwrap().contains("Node build"));
     // edits made unlocked log as the programmer
-    let log = get(p, "/api/log?n=20");
-    assert!(log.as_array().unwrap().iter().any(|e| e["type"] == "save" || e["by"] == "Programmer"), "{}", log);
+    // the log fills from the main loop, so give it a moment
+    let logged = |l: &Value| l.as_array().unwrap().iter().any(|e| e["type"] == "save" || e["by"] == "Programmer");
+    let mut log = get(p, "/api/log?n=20");
+    for _ in 0..40 { if logged(&log) { break; } sleep(50); log = get(p, "/api/log?n=20"); }
+    assert!(logged(&log), "{}", log);
     // changing the PIN needs the current one
     assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "9", "pin": "1357"})), &key).1).unwrap()["ok"], false);
     assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "2468", "pin": "1357"})), &key).1).unwrap()["ok"], true);

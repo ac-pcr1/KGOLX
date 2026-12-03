@@ -155,6 +155,8 @@ pub type R = Result<Value, String>;
 
 pub struct Engine {
     pub ctl: Controller,
+    /// Product name, short name, colour and logo URL, from the station profile (logo set by the server when it serves one).
+    pub product: Value,
     pub now: Clock,
     /// 'leader' sends at the space priority, 'follower' at the backup priority, 'syncing' sends nothing.
     pub output_role: String,
@@ -200,6 +202,7 @@ impl Engine {
             ctl: config.controller.clone(), now, output_role: "leader".into(), passive: false, looks_tag: String::new(),
             spaces: IndexMap::new(), looks: IndexMap::new(), logs: vec![], changed: true, looks_dirty: false,
             station: crate::station::station_of(&config.raw), panel: crate::station::resolve_panel(&config.raw), warnings: chk.warnings,
+            product: { let mut p = crate::station::product_of(&config.raw); p["logo"] = Value::Null; p },
             rundown_rows: None, rundown_next: 0,
             rig_state: Map::new(), station_rig: std::collections::HashMap::new(), rig_dirty: false,
             last_tick: 0.0,
@@ -1190,12 +1193,14 @@ impl Engine {
                     "version": rec.current, "versions": rec.versions.len(), "recorded": !s.cfg.looks.contains_key(name)})).collect::<Vec<_>>(),
             })
         }).collect();
-        json!({"controller": self.ctl.name, "station": {"id": self.station.0, "name": self.station.1}, "panel": self.panel,
+        json!({"controller": self.product["name"], "product": self.product, "station": {"id": self.station.0, "name": self.station.1}, "panel": self.panel,
             "role": self.output_role, "time": iso(now), "rundown": self.rundown_state(), "spaces": spaces})
     }
 
     // ---------- shared rundown: one cue list for every panel, the Stream Deck and PCR triggers ----------
-    fn studio_id(&self) -> Option<String> { if self.spaces.contains_key("main") { Some("main".into()) } else { self.spaces.keys().next().cloned() } }
+    fn studio_id(&self) -> Option<String> {
+        self.panel["studio"].as_str().filter(|id| self.spaces.contains_key(*id)).map(String::from).or_else(|| self.spaces.keys().next().cloned())
+    }
     fn rundown_rows(&self) -> Vec<(String, String)> {
         let rows = match &self.rundown_rows {
             Some(r) => r.clone(),

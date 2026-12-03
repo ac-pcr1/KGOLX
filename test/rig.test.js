@@ -7,7 +7,7 @@ import { applyPalettes, parseList, spec } from '../src/rig.js';
 import { loadProfileLibrary } from '../src/profiles.js';
 
 const ROOT = new URL('..', import.meta.url).pathname;
-const kgo = () => JSON.parse(fs.readFileSync(`${ROOT}config/stations/kgo.json`, 'utf8'));
+const kgo = () => JSON.parse(fs.readFileSync(`${ROOT}stations/kgo/station.json`, 'utf8'));
 const library = loadProfileLibrary(`${ROOT}config/fixtures`);
 const make = (opts = {}) => new Engine(kgo(), { library, ...opts });
 

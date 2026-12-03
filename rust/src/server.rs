@@ -38,6 +38,7 @@ pub struct Server {
     hub: Hub,
     root: PathBuf,
     raw: Value,
+    logo_file: Option<PathBuf>,
     station_id: String,
     node: String,
     peer_url: Option<String>,
@@ -72,10 +73,10 @@ pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
     }).collect()
 }
 
-/// The project folder (config/, public/, data/): --root, LX_ROOT, next to the binary, the working folder, or the build folder.
+/// The project folder (stations/, public/, config/): --root, LX_ROOT, next to the binary, the working folder, or the build folder.
 fn find_root(args: &HashMap<String, String>) -> PathBuf {
     if let Some(r) = args.get("root").cloned().or_else(|| std::env::var("LX_ROOT").ok()) { return PathBuf::from(r); }
-    let looks_right = |p: &Path| p.join("config/stations").is_dir() && p.join("public").is_dir();
+    let looks_right = |p: &Path| (p.join("stations").is_dir() || p.join("config/stations").is_dir()) && p.join("public").is_dir();
     let mut tries: Vec<PathBuf> = vec![];
     if let Ok(exe) = std::env::current_exe() { tries.extend(exe.ancestors().skip(1).map(|p| p.to_path_buf())); }
     if let Ok(cwd) = std::env::current_dir() { tries.extend(cwd.ancestors().map(|p| p.to_path_buf())); }
@@ -99,30 +100,32 @@ pub fn run(argv: Vec<String>) -> i32 {
     let arg = |k: &str| args.get(k).filter(|v| v.as_str() != "true").cloned();
     let flag = |k: &str| args.contains_key(k);
     let root = find_root(&args);
-    let stations_dir = root.join("config/stations");
+    use crate::stations::{station_ids, default_station, station_dir, station_file, data_dir_for, brand_file};
+    let have = || { let v = station_ids(&root); if v.is_empty() { "none".to_string() } else { v.join(", ") } };
 
-    // ---------- station file ----------
-    let station_arg = arg("station").or_else(|| std::env::var("LX_STATION").ok()).unwrap_or_else(|| "kgo".into());
+    // ---------- station file: stations/<id>/station.json (see src/stations.rs) ----------
+    let station_arg = arg("station").or_else(|| default_station(&root, std::env::var("LX_STATION").ok()));
+    if station_arg.is_none() && arg("config").is_none() {
+        eprintln!("Say which station to run: --station=<id> (stations here: {}), or put its id in stations/default", have());
+        return 2;
+    }
+    let station_arg = station_arg.unwrap_or_else(|| "default".into());
     if station_arg.is_empty() || !station_arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         eprintln!("Bad --station name: {}", station_arg);
         return 2;
     }
-    let config_path = arg("config").map(PathBuf::from).unwrap_or_else(|| stations_dir.join(format!("{}.json", station_arg.to_lowercase())));
+    let config_path = arg("config").map(PathBuf::from).unwrap_or_else(|| station_file(&root, &station_arg));
     let raw: Value = match fs::read_to_string(&config_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
         Ok(v) => v,
-        Err(e) => {
-            let mut have: Vec<String> = fs::read_dir(&stations_dir).map(|d| d.filter_map(|x| x.ok())
-                .map(|x| x.file_name().to_string_lossy().to_string()).filter(|f| f.ends_with(".json"))
-                .map(|f| f.trim_end_matches(".json").to_string()).collect()).unwrap_or_default();
-            have.sort();
-            eprintln!("Cannot read station file {}: {}\nStations here: {}", config_path.display(), e, if have.is_empty() { "none".into() } else { have.join(", ") });
-            return 2;
-        }
+        Err(e) => { eprintln!("Cannot read station file {}: {}\nStations here: {}", config_path.display(), e, have()); return 2; }
     };
+    // The station's own folder (its logo). A --config file that isn't a station.json uses the station folder by name.
+    let station_home = if config_path.file_name().map(|n| n == "station.json").unwrap_or(false) { config_path.parent().map(PathBuf::from).unwrap_or_default() } else { station_dir(&root, &station_arg) };
+    let logo_file = brand_file(&station_home, raw.pointer("/product/logo").and_then(|v| v.as_str()));
     let config = match from_value(raw.clone()) { Ok(c) => c, Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; } };
     let ctl = config.controller.clone();
     let station_id = raw["station"]["id"].as_str().map(String::from).unwrap_or_else(|| station_arg.to_lowercase());
-    let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| root.join("data").join(&station_id));
+    let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| data_dir_for(&root, &station_id));
     if let Err(e) = fs::create_dir_all(&data_dir) { eprintln!("Cannot make data folder {}: {}", data_dir.display(), e); return 2; }
     let looks_file = data_dir.join("looks.json");
     let rig_file = data_dir.join("rig.json"); // patch and palette edits from the Node build's Setup screens
@@ -152,6 +155,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; }
     };
     for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
+    if logo_file.is_some() { engine.product["logo"] = json!("/brand/logo"); }
     if let Some(r) = fs::read_to_string(&rig_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) { engine.load_rig(&r); }
     if flag("clear-programmer-pin") && engine.programmer_access().is_some() { let _ = engine.set_programmer_pin(None, "startup"); }
     else if let Some(p) = &seed_pin { if engine.programmer_access().is_none() { let _ = engine.set_programmer_pin(Some(&crate::access::pin_record(p)), "startup"); } }
@@ -161,7 +165,7 @@ pub fn run(argv: Vec<String>) -> i32 {
 
     // ---------- sACN ----------
     let (sender, receiver) = if flag("no-sacn") { (None, None) } else {
-        let base = ctl.sacn.source_name.clone().unwrap_or_else(|| "LX".into());
+        let base = ctl.sacn.source_name.clone().unwrap_or_else(|| engine.product["name"].as_str().unwrap_or("LX").to_string());
         let base = base.strip_suffix("-Primary").unwrap_or(&base).to_string();
         let unicast = arg("unicast").and_then(|a| a.parse::<Ipv4Addr>().ok());
         let iface = arg("iface").and_then(|a| a.parse::<Ipv4Addr>().ok());
@@ -176,7 +180,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     let log = OpenOptions::new().create(true).append(true).open(&log_path).ok();
     let server = Arc::new(Server {
         core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
-        hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
+        hub: Hub::new(), root: root.clone(), raw: raw.clone(), logo_file: logo_file.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
         hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, sessions: Mutex::new(HashMap::new()), prog_timeout_ms, bad_pins: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
     });
@@ -209,7 +213,8 @@ pub fn run(argv: Vec<String>) -> i32 {
 
     let rel = config_path.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_else(|_| config_path.display().to_string());
     let (sname, role) = { let c = lock(&server.core); (c.e.station.1.clone(), c.p.role.clone()) };
-    println!("{} {} (Rust), station {} ({}), copy {}{}", ctl.name.clone().unwrap_or_else(|| "Lighting controller".into()), VERSION, sname, rel, node,
+    let pname = lock(&server.core).e.product["name"].as_str().unwrap_or("").to_string();
+    println!("{} {} (Rust), station {} ({}), copy {}{}", pname, VERSION, sname, rel, node,
         peer_url.as_ref().map(|p| format!(", peer {}", p)).unwrap_or_else(|| ", no peer".into()));
     println!("  Director panel   http://localhost:{}/", http_port);
     println!("  Output monitor   http://localhost:{}/monitor", http_port);
@@ -395,7 +400,7 @@ impl Server {
             let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch}))).collect()).unwrap_or_default();
             json!({"id": id, "name": s["name"], "kind": s.get("kind").cloned().unwrap_or(Value::Null), "groups": groups, "cct": s.get("cct").cloned().unwrap_or(Value::Null)})
         }).collect();
-        json!({"type": "hello", "protocol": 1, "controller": c.e.ctl.name, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
+        json!({"type": "hello", "protocol": 1, "controller": c.e.product["name"], "product": c.e.product, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
             "role": c.p.role, "node": self.node, "spaces": spaces, "universes": self.universes})
     }
     fn levels(&self, c: &Core, with_universes: bool) -> Value {
@@ -630,6 +635,13 @@ impl Server {
         // static files
         let mut p = if req.path == "/" { "/index.html".to_string() } else { req.path.clone() };
         if p == "/monitor" { p = "/monitor.html".into(); }
+        if p == "/status" { p = "/status.html".into(); } // read-only status for anyone in the control room
+        if p == "/brand/logo" { // the station's logo, from its profile
+            return match self.logo_file.as_ref().and_then(|f| fs::read(f).ok().map(|d| (f, d))) {
+                Some((f, d)) => (200, crate::stations::mime_of(f).into(), d, vec![]),
+                None => (404, "text/plain".into(), b"No logo".to_vec(), vec![]),
+            };
+        }
         if p == "/setup/" { return (302, "text/plain".into(), vec![], vec![("location", "/setup".into())]); }
         if p == "/setup" { p = "/index.html".into(); } // the programmer's entry: same panel, opens on the unlock page
         if p.split(['/', '\\']).any(|s| s == "..") { return (403, "text/plain".into(), b"Forbidden".to_vec(), vec![]); }
@@ -638,7 +650,7 @@ impl Server {
             Ok(data) => {
                 let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let mime = match ext { "html" => "text/html; charset=utf-8", "js" => "text/javascript; charset=utf-8", "css" => "text/css", "json" => "application/json",
-                    "svg" => "image/svg+xml", "png" => "image/png", _ => "application/octet-stream" };
+                    "svg" => "image/svg+xml", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", _ => "application/octet-stream" };
                 (200, mime.into(), data, vec![])
             }
             Err(_) => (404, "text/plain".into(), b"Not found".to_vec(), vec![]),
@@ -953,7 +965,7 @@ struct DialItem { space: String, look: String, label: String, live: bool }
 
 fn dial_list(st: &Value, dial: &str) -> Vec<DialItem> {
     let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
-    let Some(studio) = spaces.iter().find(|s| s["id"] == "main").or_else(|| spaces.first()).cloned() else { return vec![] };
+    let Some(studio) = spaces.iter().find(|s| s["id"] == st["panel"]["studio"]).or_else(|| spaces.first()).cloned() else { return vec![] };
     let names = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
     let looks = |s: &Value| -> Vec<(String, String)> { s["looks"].as_array().map(|a| a.iter().map(|l| (l["name"].as_str().unwrap_or("").to_string(), l["label"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default() };
     let label = |s: &Value, n: &str| looks(s).into_iter().find(|(k, _)| k == n).map(|(_, l)| if l.is_empty() { n.to_string() } else { l }).unwrap_or_else(|| n.to_string());

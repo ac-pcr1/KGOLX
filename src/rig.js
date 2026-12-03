@@ -12,7 +12,7 @@
 // groups:        {name: {u, ch: "1-3,6", label?, eos?}}   the addresses that carry light, on one universe
 // palettes:      {ip|cp|pr|fp|bp: {id: {label, level?, all?, byType?, byFixture?}}}
 //                ip intensity, cp colour, pr preset (any parameter); fp focus and bp beam are allowed in the data
-//                for rigs with moving lights, but KGO has none. Values are percent. level is the intensity.
+//                for rigs with moving lights, but the studios here have none. Values are percent. level is the intensity.
 //                byType {typeId: {param: pct}} and byFixture {channel: {param: pct, _level?: pct}} win over all.
 
 export const PALETTE_KINDS = {
@@ -22,7 +22,7 @@ export const PALETTE_KINDS = {
   fp: { label: 'Focus', short: 'FP', movingLights: true },
   bp: { label: 'Beam', short: 'BP', movingLights: true },
 };
-export const SETUP_PALETTE_KINDS = ['ip', 'cp', 'pr']; // what KGO's Setup screen offers
+export const SETUP_PALETTE_KINDS = ['ip', 'cp', 'pr']; // what the Setup screen offers
 
 // Colour emitters: on a fixture with no intensity parameter ("virtual intensity") these carry the light.
 const RIG_EMITTER = /^(red|green|blue|white|amber|lime|cyan|indigo|uv|mint|cool_?white|warm_?white|ww|cw)$/i;

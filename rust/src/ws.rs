@@ -1,5 +1,5 @@
 //! Minimal WebSocket server side (RFC 6455): text frames, ping/pong, close. The live levels feed that
-//! KGO 3D and the director panel subscribe to, same messages as the Node build.
+//! the 3D viewers and the director panel subscribe to, same messages as the Node build.
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpStream;

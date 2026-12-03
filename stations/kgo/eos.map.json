@@ -1,5 +1,5 @@
 {
-  "_about": "Which Eos cue becomes which KGOLX look, and which Eos effect becomes which hit, for the KGO Studio. Mapped from the operator macro page (magic sheet 3.5): talent macros 70 to 80 and Promo, scenic cues in lists 6 and 101 to 104, blackout macro 2003. Each look holds only the addresses its Eos list (or sub) holds and they stack latest-takes-precedence, as the Eos faders do. tools/eos-import.js reads this with the show's ASCII export and rewrites the Studio space of config/stations/kgo.json. Edit this file, not the station file, then rerun the importer.",
+  "_about": "Which Eos cue becomes which KGO LX look, and which Eos effect becomes which hit, for the KGO Studio. Mapped from the operator macro page (magic sheet 3.5): talent macros 70 to 80 and Promo, scenic cues in lists 6 and 101 to 104, blackout macro 2003. Each look holds only the addresses its Eos list (or sub) holds and they stack latest-takes-precedence, as the Eos faders do. tools/eos-import.js reads this with the show's ASCII export and rewrites the Studio space of station.json beside this file. Edit this file, not the station file, then rerun the importer.",
   "station": "kgo",
   "space": "main",
   "showName": "KGO_Studio_022024.asc",

@@ -1,8 +1,8 @@
-// KGOLX panel v2: the programmer's Setup screens. PATCH (fixtures: channel, universe/address, mode, label),
+// Panel v2: the programmer's Setup screens. PATCH (fixtures: channel, universe/address, mode, label),
 // GROUPS (saved fixture selections) and PALETTES (intensity, colour and preset values, applied to groups in
 // Edit) and PLAYBACK (each look's priority and HTP/LTP intensity). These pages exist only in programmer mode (see core.js); the controller refuses their API without the
 // programmer PIN. Every change is saved on the controller (rig.json), goes to the peer copy, and is sent to the
-// KGO 3D link; RESET TO SHOW FILE goes back to the station file's patch.
+// 3D viewer link; RESET TO SHOW FILE goes back to the station file's patch.
 (() => {
   const lx = window.LX; if (!lx) return;
   const { h, backend } = lx;

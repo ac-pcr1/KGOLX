@@ -2,7 +2,7 @@
 // green screen trims, color temperature, versioned looks with rollback, and chases (the main studio's "hits").
 // Pure JavaScript with no Node imports, so the same file runs in the browser demo.
 
-import { checkStation, resolvePanel } from './station.js';
+import { checkStation, resolvePanel, productOf } from './station.js';
 import { editRig, groupFixtures, applyPalettes, keyFixtures, fixtureUsage, expand, PALETTE_KINDS, intensityAddrs, footprintAddrs } from './rig.js';
 
 export const SOURCES_ALLOWED_ON_AIR = new Set(['rosstalk', 'gpi', 'cc', 'closure', 'rundown', 'shutoff', 'system']);
@@ -60,7 +60,9 @@ export class Engine {
     const chk = checkStation(config);
     if (chk.errors.length) throw new Error(`Station file has ${chk.errors.length} problem${chk.errors.length > 1 ? 's' : ''}:\n  ${chk.errors.join('\n  ')}`);
     this.warnings = chk.warnings;
-    this.station = { id: config.station?.id || 'default', name: config.station?.name || this.ctl.name || 'Studio' };
+    // Product name, colour and logo come from the station profile; logoUrl is where this copy serves the logo.
+    this.product = { ...productOf(config), logo: opts.logoUrl || null };
+    this.station = { id: config.station?.id || 'default', name: config.station?.name || this.product.name };
     this.panel = resolvePanel(config);
     this.now = opts.now || (() => Date.now());
     this.onLog = opts.onLog || (() => {});
@@ -1055,7 +1057,7 @@ export class Engine {
   }
 
   // ---------- shared rundown: one cue list for every panel, the Stream Deck and PCR triggers ----------
-  _studio() { return this.spaces.get('main') || this.spaces.values().next().value; }
+  _studio() { return this.spaces.get(this.panel.studio) || this.spaces.values().next().value; }
   _rundownRows() {
     const S = this._studio();
     const rows = this.rundown.rows ?? (S?.cfg.dayparts || []).map(look => ({ space: S.id, look }));
@@ -1105,7 +1107,7 @@ export class Engine {
   state() {
     const now = this.now();
     return {
-      controller: this.ctl.name, station: this.station, panel: this.panel, role: this.outputRole, time: new Date(now).toISOString(),
+      controller: this.product.name, product: this.product, station: this.station, panel: this.panel, role: this.outputRole, time: new Date(now).toISOString(),
       rundown: this.rundownState(),
       spaces: [...this.spaces.values()].map(S => {
         const min = S.cfg.idleShutoffMin || 0;

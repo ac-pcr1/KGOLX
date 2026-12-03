@@ -1,13 +1,14 @@
-# KGOLX: studio lighting controller (prototype)
+# Studio lighting controller (prototype)
 
 One controller for every lit space: Studio, Green Screen VR, Interview, Rooftop and the Flash cameras (Flashcam, Tricaster/Stream, East37). It is
 meant to replace both the Q server and Eos for day-to-day running. Looks and hits fire from the switcher (RossTalk),
 contact closures, Stream Decks (Companion) or the director panel, and go out as sACN. Two copies run side by side and
 take over from each other. Live levels go out on a WebSocket so KGO 3D can light its virtual studios to match.
 
-One codebase serves any station. Everything station-specific (spaces, universes, looks, hits, triggers, panel tabs)
-lives in one station file under `config/stations/`. KGO and KFSN (Fresno: a main studio and one FlashCam for now) are
-the two profiles so far. See "Stations" below.
+One codebase serves any station. Everything station-specific (the product name and branding, spaces, universes,
+patch, looks, hits, triggers, tally, panel tabs) lives in that station's own folder, `stations/<id>/`. The same code
+runs as KGO LX at KGO and KFSN LX at KFSN (Fresno: a main studio and one FlashCam for now). See "Stations" and
+"Forking for a station" below.
 
 Everything here runs locally with simulated studios. No outside services, no dependencies: Node 20 or newer only.
 A Rust build of the same controller, with the same config, API and panel, is in `rust/` (see `rust/README.md`).
@@ -15,7 +16,7 @@ A Rust build of the same controller, with the same config, API and panel, is in 
 ## Run it
 
 ```
-node src/server.js --sim                    # KGO (the default station)
+node src/server.js --sim                    # the default station (stations/default, KGO here)
 node src/server.js --station=kfsn --sim     # KFSN
 ```
 
@@ -28,8 +29,9 @@ node src/server.js --station=kfsn --sim     # KFSN
 that has one (KGO's rooftop: move it from the Rooftop tab). Without it the controller starts dark and waits for
 triggers.
 
-Other options: `--station=kgo` (or `LX_STATION=kgo`), `--config=path/to/station.json` (any file in place of a named
-station), `--port=8080`, `--data=dir` (saved looks, state and the event log; default `data/<station>/`),
+Other options: `--station=kgo` (or `LX_STATION=kgo`; with neither, the id in `stations/default`),
+`--config=path/to/station.json` (any file in place of a named station), `--port=8080`, `--data=dir` (saved looks,
+state and the event log; default `stations/<station>/data/`, or `data/<station>/` where an older copy already saved),
 `--unicast=10.x.x.x` (send sACN to one node instead of multicast), `--iface=10.x.x.x` (network card for multicast),
 `--no-sacn`, `--token=secret` (require a token on every command; GET commands take `&token=`; both copies need the
 same token), `--programmer-timeout=30` (minutes without Setup work before a programmer tab locks again),
@@ -62,7 +64,7 @@ copies that open on one view or Edit layout. Good for showing people; nothing le
   3 set, 4 overflow (empty in the show). The other spaces get one universe each: Green Screen 5, Interview 6,
   Rooftop 7, Flash 1 to 4 (Flashcam, Tricaster/Stream, East37, spare) on 8 to 11; those are still placeholders.
   A space's `universe` applies to all its groups; a group's own `u` overrides it.
-- **Looks** are per space, in the station file (`config/stations/kgo.json`), as group levels or as DMX addresses
+- **Looks** are per space, in the station file (`stations/kgo/station.json`), as group levels or as DMX addresses
   (`channels`, percent). Studio's looks are imported from Eos (see below): dayparts Morning, Midday, Afternoon,
   Afternoon 2, Night, and specials ATG, Dubs ATG, Election, BTH, Promo, Interview.
 - **Effects** (Studio): a short bank of sports and promo effects from the Eos effects: 49ers FX, Warriors FX,
@@ -84,27 +86,52 @@ copies that open on one view or Edit layout. Good for showing people; nothing le
 - **Green screen trims**: backing evenness, talent key and spill/backlight, each plus or minus 50% on top of the look.
 - **Color temperature**: per space, or "Match color temp" in the header sets every space with CCT control at once.
 - **Version history**: saving over a look keeps the old one. Rollback copies an old version forward as a new
-  version, so nothing is ever lost. Everything lands in `data/events.log` (one JSON line per event).
+  version, so nothing is ever lost. Everything lands in the station's the station's `events.log` (one JSON line per event).
 - **Capture from Eos**: fire a cue on Eos, then Looks & history > name it > "Capture from Eos". The controller
   listens to sACN from other consoles on its universes and saves what Eos is sending as the look.
-- **Redundancy**: two copies of KGOLX back each other up. See below.
+- **Redundancy**: two copies of the controller back each other up. See below.
 
 ## Stations
 
-Every station runs the same code. A station file holds everything that differs:
+Every station runs the same code. Each station has a folder of its own, and nothing outside it names a station:
+
+```
+stations/
+  default               one line: the station a copy runs with no --station (kgo here)
+  kgo/
+    station.json        the station profile (below)
+    brand/logo.svg      the logo the profile names
+    eos.map.json        how its Eos show imports
+    eos.report.md       the last import's report (not in git: it lists the show's labels)
+    fixtures/           fixture profiles only this station uses (optional; config/fixtures/ is shared)
+    data/               saved looks, Setup edits, state and the event log (made at run time, not in git)
+  kfsn/
+    station.json
+    brand/logo.svg
+```
+
+The station file holds everything that differs:
 
 | Block | What it holds |
 | --- | --- |
-| `station` | `id` (matches the file name) and the name shown on the panel |
-| `controller` | controller name (panel title, sACN source name), ports, sACN priorities, redundancy timing |
-| `panel` | tabs in order (`{id, label, spaces: [...]}`), optional notes under a space's controls |
+| `station` | `id` (matches the folder name) and the station's name, shown beside the product name |
+| `product` | `name` (`KGO LX`, `KFSN LX`: every page, the browser tab, the status page, the Companion export, the console and the sACN source name), `short`, `colour` (`#rrggbb`, the title colour) and `logo` (a file in the station folder, served at `/brand/logo`) |
+| `controller` | ports, sACN source name and priorities, redundancy timing |
+| `panel` | `studio` (the space the Studio page, Stream Deck map and rundown work on), tabs in order (`{id, label, spaces: [...]}`), optional notes under a space's controls |
 | `simulation` | starting looks for `--sim` and the demo page only |
 | `spaces` | each lit space: universe, channel groups, looks, and optionally dayparts, specials, presets, hits and chases, trims, CCT, a light sensor, idle shutoff |
 | `triggers` | RossTalk strings, GPIs, Companion `CC` buttons and contact closures, each mapped to an action |
 
-`config/stations/kgo.json` is KGO. `config/stations/kfsn.json` is KFSN: a Main Studio on universes 1 and 2 (talent,
-set) with placeholder dayparts, two specials and two placeholder hits, and one FlashCam on universe 3. All of KFSN's
-patch, looks, hits and macro names are placeholders until KFSN sends its show file or patch sheet.
+A space's `tsl` block (TSL destination and index) and `priority` (sACN), its fixtures, groups and palettes, and its
+looks all live here too, so the patch, palettes, tally destinations and Companion export are the station's own.
+
+`stations/kgo/` is KGO. `stations/kfsn/` is KFSN: a Main Studio on universes 1 and 2 (talent, set) with placeholder
+dayparts, two specials and two placeholder hits, and one FlashCam on universe 3. All of KFSN's patch, looks, hits and
+macro names are placeholders until KFSN sends its show file or patch sheet. Its `_site` notes hold what is public
+about the studio (Studio B, opened October 2022: a curved set by Devlin Design Group built by Unit 11, lit by Bill
+Holshevnikoff with Brightline fixtures, four LED walls including a 20 ft panoramic wall, Ross CamBots). Fixture
+models and DMX modes wait on a site visit, and the Brightline fixtures may be replaced, so the patch stays a
+placeholder until then.
 
 The panel builds itself from the file: a space with dayparts, specials or presets gets those rows, one with chases gets
 the Hits row, trims, a light sensor and CCT get their controls, and several on/off spaces on one tab show as a grid of
@@ -144,21 +171,38 @@ Adding a space is a change to the station file only; no code changes:
 4. Restart both copies (stop the follower first, then hand over and restart the other). Check the console for
    warnings.
 
-A new station is a new file: copy `config/stations/kfsn.json` to `config/stations/<id>.json`, set `station.id` to
-`<id>`, rename the controller, and edit its spaces and triggers. Run it with `--station=<id>`; `npm test` checks every
-station file in the folder, and `npm run demo` builds a demo page for it.
+A new station is a new folder: copy `stations/kfsn/` to `stations/<id>/`, set `station.id` to `<id>`, set
+`product.name`, `colour` and the logo in `brand/`, and edit its spaces and triggers. Run it with `--station=<id>`;
+`npm test` checks every station in `stations/`, and `npm run demo` builds a demo page for it. Older checkouts kept
+the file at `config/stations/<id>.json` and saved data in `data/<id>/`; both still load until moved.
+
+## Forking for a station
+
+For now every station runs this one codebase. A station that wants to change the code for itself can fork it later,
+and keep taking fixes from here:
+
+1. Fork the repo. Keep your own `stations/<id>/` folder and put your id in `stations/default`. Delete the other
+   stations' folders if you like; nothing else refers to them.
+2. Put every station-specific change in your folder: the profile, logo, Eos map, extra fixture profiles. The core
+   (`src/`, `public/`, `rust/`, `tools/`, `config/fixtures/`) names no station, and a test (`core code names no
+   station`) fails if it ever does, so a core fix never touches your folder.
+3. Pull fixes: `git remote add upstream <this repo>`, then `git fetch upstream` and `git merge upstream/main` (or
+   rebase). Your folder and upstream's core don't overlap, so these merge cleanly; the one file both sides may
+   touch is `stations/default`, and yours wins.
+4. A code change you make that other stations would want: send it back as a pull request against the core, without
+   your station folder.
 
 ## Priority
 
 Two kinds, as on a console: sACN priority decides between sources on the network, playback priority decides between
-looks inside KGOLX.
+looks inside the controller.
 
 - **sACN priority, per universe.** Each universe goes out at one priority, 150 unless set. A programmer sets it on
   PATCH (the sACN PRIORITY bar under the universe), 11 to 190; STATION DEFAULT goes back to the station file's (the
   highest `priority` of the spaces on that universe). It is saved with the rig and goes to the peer copy. Everything
   else keeps its spacing from it: the work light (panic) goes out 50 higher, up to 200; the backup copy 10 lower; the
   backup copy in panic 40 higher. So the leading controller always wins over the backup, and panic over both. Set a
-  universe below 100 to let another console (Eos at 100) take it over, or higher to keep KGOLX on top of one.
+  universe below 100 to let another console (Eos at 100) take it over, or higher to keep this controller on top of one.
 - **Playback priority, per look (1 to 10, 5 normal).** Looks stack in the order they are fired, as on an Eos fader
   stack. A look at a higher priority keeps every address it names, whatever is fired after it at a lower priority, until
   a base look clears the stack. At equal priority the latest look wins (LTP), as before.
@@ -194,7 +238,7 @@ node src/server.js --node=B --peer=http://LX-A:8080
   `/api/companion-peer`.
 - **A copy that restarts** sends nothing while it syncs. If the other copy is leading it copies its state and follows;
   it never takes the lead back on its own. If nobody answers within 3 s (`startupGraceMs`) it leads alone with the
-  last look it saved (`data/state.json`).
+  last look it saved (`state.json` in the station's data folder).
 - **Handover** on purpose (before maintenance): "Hand over to B" in the panel's health line, or
   `POST /api/peer/handover`. The lights don't change.
 - **If both copies stop**, there is no third source any more (Eos is no longer part of failover). What the lights do
@@ -204,7 +248,7 @@ node src/server.js --node=B --peer=http://LX-A:8080
 
 ## Control room: tally, key feedback, status and the trigger log
 
-KGOLX sends its state back out, so the control room sees what is live without asking the lighting position.
+The controller sends its state back out, so the control room sees what is live without asking the lighting position.
 
 - **TSL UMD to the multiviewer.** Each space's live look as under-monitor text (`STUDIO: NIGHT + ATG`, `WORK LIGHT`,
   `FX 49ERS`) with tallies: red on air, green live, amber work light. TSL 3.1 (18-byte packets, 16 characters; tally 1
@@ -221,7 +265,7 @@ KGOLX sends its state back out, so the control room sees what is live without as
   URL and variable for every key.
 - **Status page.** `http://<controller>:8080/status`, open to anyone with no PIN and read only: each space's live look
   and on-air state; each universe's sACN priority from this copy, the other sACN sources seen on it and who wins (red
-  when another source outranks KGOLX); which copy leads and the peer link; the RossTalk and closure listeners; the TSL
+  when another source outranks this controller); which copy leads and the peer link; the RossTalk and closure listeners; the TSL
   destinations and the last text sent. STATUS in the panel's top bar opens it. JSON: `GET /api/status`.
 - **Trigger-to-look log.** Every input that can change the lighting (RossTalk lines and GPI/CC, contact closures,
   Companion, panel buttons, the rundown) is logged with where it came from and what it did: `RossTalk "GPI 3" from
@@ -229,7 +273,7 @@ KGOLX sends its state back out, so the control room sees what is live without as
   the last 50 (from the leading copy); `GET /api/triggers?n=100&source=closure`; each also goes to `data/events.log`
   as a `trigger` line.
 
-There is deliberately no Live/Blind mode: KGOLX plays recorded looks for broadcast. EDIT is blind until PREVIEW, which
+There is deliberately no Live/Blind mode: the controller plays recorded looks for broadcast. EDIT is blind until PREVIEW, which
 puts the edit on output (off air only) before UPDATE or FIRE.
 
 ## Stream Deck through Companion
@@ -311,28 +355,28 @@ in the looks list, in the header and on Studio. The fire response carries `versi
 ## Importing the Eos show
 
 `tools/eos-import.js` reads an Eos ASCII export (File, Export, ASCII on the console) and rewrites the Studio space of
-the KGO station file. What maps where lives in `config/eos/kgo.map.json`; edit that, not the station file, and rerun:
+the KGO station file. What maps where lives in `stations/kgo/eos.map.json`; edit that, not the station file, and rerun:
 
     node tools/eos-import.js KGO_Studio.asc            # dry run
-    node tools/eos-import.js KGO_Studio.asc --write    # writes config/stations/kgo.json and config/eos/kgo.report.md
+    node tools/eos-import.js KGO_Studio.asc --write    # writes stations/kgo/station.json and stations/kgo/eos.report.md
 
 - Patch: every fixture is rendered through its Eos personality to DMX addresses, so a look is a list of addresses and
   levels. Virtual-intensity fixtures (Cineo, LED tape and similar) get their colour emitters scaled by intensity.
 - Looks: a cue, or cues layered the way the Eos macros run faders (the later list takes the channels it holds).
   Intensity comes from each cue's tracked levels; other parameters track through the list from home, and palette and
   preset references are looked up.
-- Groups: each Eos group becomes one KGOLX group per universe it touches.
+- Groups: each Eos group becomes one controller group per universe it touches.
 - Palettes: the intensity, colour and preset palettes, with the values recorded per fixture (focus and beam palettes
   are left out; KGO has no moving lights). See Programmer setup.
 - Hits: Eos effects become chases on a base look (palette steps, flashes, a six-hue stand-in for rainbow effects).
-- The report (`config/eos/kgo.report.md`, not in git) lists the patch, what was imported, every labelled cue left out,
+- The report (`stations/kgo/eos.report.md`, not in git) lists the patch, what was imported, every labelled cue left out,
   and the questions still open. The raw show export is not kept in the repo.
 - Work lights: the map's `workLights` names the work light group (Eos group 69, Work Lights). The Studio holds it at
   zero in every look except the `work` look, since work lights normally come up only once the broadcast day is over.
   The looks keep the levels Eos recorded. The report lists every cue that has work lights up, so they can be taken
   out on the console. The current show has them up in the seven talent base cues: SW 20%, SE 100%, Tungsten North
   Backstage 20%.
-- Not carried over: dimmer curves, effects running inside a look, and Eos fade profiles (KGOLX crossfades every
+- Not carried over: dimmer curves, effects running inside a look, and Eos fade profiles (the controller crossfades every
   address linearly, including snap parameters).
 
 ## Work lights
@@ -472,7 +516,7 @@ in the control rooms see STUDIO, B STUDIOS and LOG, nothing else.
   with nothing recorded for those fixtures are dimmed. Looks keep the palette number (`"palettes": {"group":
   {"cp": "15"}}`), so updating a palette updates every look that uses it, as on Eos. Focus and beam palettes are
   allowed in the data for rigs with moving lights; KGO has none, so the screen leaves them out.
-- **Where edits live:** on the controller in `data/<station>/rig.json`, copied to the peer, and sent to the KGO 3D
+- **Where edits live:** on the controller in the station's `data/rig.json`, copied to the peer, and sent to the KGO 3D
   link (`patch` messages go again after each edit). RESET TO STATION FILE drops a space's edits. Edits follow the
   on-air lockout. Re-importing the Eos show changes the station file, not `rig.json`.
 - **Rust build:** plays palettes in looks, reads `rig.json` and the peer's edits, and has the same PIN, sessions and
@@ -488,9 +532,10 @@ it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
 
 ## Files
 
-- `config/stations/kgo.json`, `config/stations/kfsn.json`: one file per station (spaces, universes, channel groups,
-  looks, hits, triggers, panel tabs, redundancy timing)
-- `src/station.js`: checks a station file, works out the panel tabs and the simulation start
+- `stations/<id>/`: one folder per station (profile, branding, Eos map, saved data); `stations/default` names the
+  station a copy runs by default
+- `src/station.js`: checks a station file, works out the product name, panel tabs and simulation start;
+  `src/stations.js`: where each station's files live
 - `src/engine.js`: looks, fades, lockout, work light, shutoff, sensor, trims, CCT, versions, hits, state snapshots
   (also runs in the browser)
 - `src/rig.js`: the patch, groups and palettes, and the programmer's edits to them; `src/profiles.js`: the fixture
@@ -502,7 +547,7 @@ it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
   receive; `src/ws.js`: WebSocket server
 - `rust/`: the same controller in Rust
 - `public/`: director panel, output monitor, demo backend, KGO 3D link
-- `tools/`: test sender, demo builder, Eos importer; `config/eos/`: the import map; `test/`: tests
+- `tools/`: test sender, demo builder, Eos importer; `config/fixtures/`: the shared fixture profile library; `test/`: tests
 
 ## Not built yet
 

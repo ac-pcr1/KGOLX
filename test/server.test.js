@@ -60,7 +60,7 @@ test('RossTalk over TCP fires a look and the WebSocket feed shows it', async () 
 });
 
 test('KGO 3D link: subscribe with patch: true, then every fixture decodes from the universes by Eos channel', async () => {
-  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.KGOLXFixtures; })();
+  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.LXFixtures; })();
   const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
   const msgs = [];
   ws.onmessage = e => msgs.push(JSON.parse(e.data));
@@ -80,7 +80,7 @@ test('KGO 3D link: subscribe with patch: true, then every fixture decodes from t
 });
 
 test('KGO 3D look preview: render sends a look\'s levels without touching output, work lights held off', async () => {
-  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.KGOLXFixtures; })();
+  const LXF = (() => { const root = {}; new Function('self', 'module', fs.readFileSync(path.join(ROOT, 'public/lx-fixtures.js'), 'utf8'))(root, undefined); return root.LXFixtures; })();
   const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
   const msgs = [];
   ws.onmessage = e => msgs.push(JSON.parse(e.data));
@@ -370,4 +370,19 @@ test('control room state out: TSL tally to the multiviewer, Companion keys lit b
   assert.ok(st.triggers.some(x => x.source === 'companion' && x.did.some(d => /Interview/.test(d.text))));
   const html = await fetch(`${base}/status`).then(r => r.text());
   assert.match(html, /<title>/);
+});
+
+test('the station profile names the product: title, colour, logo, status page and sACN source', async () => {
+  const st = await get('/api/state', null);
+  const prof = JSON.parse(fs.readFileSync(path.join(ROOT, 'stations', st.station.id, 'station.json'), 'utf8'));
+  assert.equal(st.product.name, prof.product.name);
+  assert.equal(st.controller, prof.product.name);
+  assert.equal(st.product.logo, '/brand/logo');
+  const logo = await fetch(base + '/brand/logo');
+  assert.equal(logo.status, 200);
+  assert.match(logo.headers.get('content-type'), /svg/);
+  assert.equal(await logo.text(), fs.readFileSync(path.join(ROOT, 'stations', st.station.id, prof.product.logo), 'utf8'));
+  const s = await get('/api/status', null);
+  assert.equal(s.product.name, prof.product.name);
+  assert.equal((await fetch(base + '/../stations/kgo/station.json')).status === 200, false, 'station files are not served');
 });

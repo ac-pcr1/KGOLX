@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { Engine } from '../src/engine.js';
 
-const kgo = JSON.parse(fs.readFileSync(new URL('../config/stations/kgo.json', import.meta.url)));
+const kgo = JSON.parse(fs.readFileSync(new URL('../stations/kgo/station.json', import.meta.url)));
 const WL = [17, 33, 330]; // universe 1: the Eos Work Lights group (69)
 function make() {
   let t = 1_000_000;

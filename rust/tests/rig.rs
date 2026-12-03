@@ -1,7 +1,7 @@
 //! Palettes in looks, checked against the Node build's output for the same looks (test/rig.test.js has the editing).
 mod common;
 use common::*;
-use kgolx::config::LookDef;
+use studio_lx::config::LookDef;
 use serde_json::{json, Value};
 
 fn kgo_with_test_palettes() -> T {

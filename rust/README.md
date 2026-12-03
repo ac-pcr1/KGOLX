@@ -1,7 +1,7 @@
-# KGOLX, Rust build
+# Studio lighting controller, Rust build
 
 The same controller as the Node version in `src/`, as one native binary. It reads the same station files
-(`config/stations/*.json`), serves the same director panel (`public/`), answers the same HTTP and WebSocket
+(`stations/<id>/station.json`), serves the same director panel (`public/`), answers the same HTTP and WebSocket
 API, writes the same saved-looks, event log and state files, and speaks the same copy-to-copy protocol.
 So Companion buttons, the KGO 3D lighting link script and the panel work unchanged against either build,
 and a Rust copy and a Node copy can even back each other up.
@@ -15,7 +15,7 @@ cd rust
 cargo build --release
 ```
 
-The binary is `target/release/kgolx` (`kgolx.exe` on Windows). It has no runtime dependencies.
+The binary is `target/release/studio-lx` (`studio-lx.exe` on Windows). It has no runtime dependencies.
 
 ## Run
 
@@ -23,10 +23,10 @@ Run it from the project folder, or anywhere with `--root` pointing at the folder
 `public/`. It also finds that folder on its own when the binary sits inside it.
 
 ```
-kgolx --station=kgo                       # KGO, one copy
-kgolx --station=kfsn --sim                # KFSN with simulated starting looks, no hardware needed
-kgolx --node=A --peer=http://10.0.0.12:8080   # copy A of a pair
-kgolx --node=B --peer=http://10.0.0.11:8080   # copy B of a pair
+studio-lx --station=kgo                       # KGO, one copy
+studio-lx --station=kfsn --sim                # KFSN with simulated starting looks, no hardware needed
+studio-lx --node=A --peer=http://10.0.0.12:8080   # copy A of a pair
+studio-lx --node=B --peer=http://10.0.0.11:8080   # copy B of a pair
 ```
 
 The options are the Node build's: `--station`, `--config`, `--data`, `--port`, `--rosstalk`, `--closures`,
