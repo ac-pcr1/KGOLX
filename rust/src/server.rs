@@ -1,0 +1,683 @@
+//! The running controller: HTTP API and director panel, RossTalk, closures, sACN out and in, the WebSocket
+//! live feed, and the peer copy that takes over if this one stops. Same options, routes and JSON as src/server.js.
+use crate::config::from_value;
+use crate::engine::Engine;
+use crate::http::{post_json, read_request, write_response, Request};
+use crate::peer::{Peer, Settings, Submit};
+use crate::sacn::{SacnReceiver, SacnSender};
+use crate::station::{default_hit_space, simulation_start};
+use crate::util::{b64_encode, now_ms, num, truthy};
+use crate::ws::{self, Hub};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufReader, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+pub const VERSION: &str = "0.3.0";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_signal(_: i32) { STOP.store(true, Ordering::SeqCst); }
+extern "C" { fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }
+
+struct Core {
+    e: Engine,
+    p: Peer,
+    recent: VecDeque<Value>,
+    health: Map<String, Value>,
+    state_dirty: bool,
+    log: Option<File>,
+}
+
+pub struct Server {
+    core: Mutex<Core>,
+    hub: Hub,
+    root: PathBuf,
+    raw: Value,
+    station_id: String,
+    node: String,
+    peer_url: Option<String>,
+    token: Option<String>,
+    sender: Mutex<Option<SacnSender>>,
+    receiver: Option<SacnReceiver>,
+    universes: Vec<u16>,
+    hit_space: Option<String>,
+    settings: Settings,
+    started: f64,
+    level_seq: AtomicU64,
+    looks_file: PathBuf,
+    state_file: PathBuf,
+}
+
+type Out = Result<Reply, String>;
+enum Reply { Json(Value), Text(String) }
+
+fn ok(v: Value) -> Out { Ok(Reply::Json(v)) }
+
+/// --key=value and --flag, like the Node build.
+pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
+    argv.iter().map(|a| match a.strip_prefix("--") {
+        Some(rest) => match rest.split_once('=') { Some((k, v)) => (k.to_string(), v.to_string()), None => (rest.to_string(), "true".to_string()) },
+        None => (a.clone(), "true".to_string()),
+    }).collect()
+}
+
+/// The project folder (config/, public/, data/): --root, LX_ROOT, next to the binary, the working folder, or the build folder.
+fn find_root(args: &HashMap<String, String>) -> PathBuf {
+    if let Some(r) = args.get("root").cloned().or_else(|| std::env::var("LX_ROOT").ok()) { return PathBuf::from(r); }
+    let looks_right = |p: &Path| p.join("config/stations").is_dir() && p.join("public").is_dir();
+    let mut tries: Vec<PathBuf> = vec![];
+    if let Ok(exe) = std::env::current_exe() { tries.extend(exe.ancestors().skip(1).map(|p| p.to_path_buf())); }
+    if let Ok(cwd) = std::env::current_dir() { tries.extend(cwd.ancestors().map(|p| p.to_path_buf())); }
+    tries.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/..")));
+    tries.into_iter().find(|p| looks_right(p)).unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn lock(m: &Mutex<Core>) -> MutexGuard<'_, Core> { m.lock().unwrap_or_else(|e| e.into_inner()) }
+fn s60(v: Option<&Value>, d: &str) -> String {
+    let s = match v { Some(Value::String(s)) if !s.is_empty() => s.clone(), Some(v) if truthy(v) => v.to_string(), _ => d.to_string() };
+    s.chars().take(60).collect()
+}
+/// A command object, leaving out fields the caller did not give (as JSON.stringify drops undefined).
+fn cmd(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Object(pairs.into_iter().filter(|(_, v)| !v.is_null()).map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Runs the controller until SIGINT/SIGTERM. Returns the process exit code.
+pub fn run(argv: Vec<String>) -> i32 {
+    let args = parse_args(&argv);
+    let arg = |k: &str| args.get(k).filter(|v| v.as_str() != "true").cloned();
+    let flag = |k: &str| args.contains_key(k);
+    let root = find_root(&args);
+    let stations_dir = root.join("config/stations");
+
+    // ---------- station file ----------
+    let station_arg = arg("station").or_else(|| std::env::var("LX_STATION").ok()).unwrap_or_else(|| "kgo".into());
+    if station_arg.is_empty() || !station_arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        eprintln!("Bad --station name: {}", station_arg);
+        return 2;
+    }
+    let config_path = arg("config").map(PathBuf::from).unwrap_or_else(|| stations_dir.join(format!("{}.json", station_arg.to_lowercase())));
+    let raw: Value = match fs::read_to_string(&config_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => {
+            let mut have: Vec<String> = fs::read_dir(&stations_dir).map(|d| d.filter_map(|x| x.ok())
+                .map(|x| x.file_name().to_string_lossy().to_string()).filter(|f| f.ends_with(".json"))
+                .map(|f| f.trim_end_matches(".json").to_string()).collect()).unwrap_or_default();
+            have.sort();
+            eprintln!("Cannot read station file {}: {}\nStations here: {}", config_path.display(), e, if have.is_empty() { "none".into() } else { have.join(", ") });
+            return 2;
+        }
+    };
+    let config = match from_value(raw.clone()) { Ok(c) => c, Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; } };
+    let ctl = config.controller.clone();
+    let station_id = raw["station"]["id"].as_str().map(String::from).unwrap_or_else(|| station_arg.to_lowercase());
+    let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| root.join("data").join(&station_id));
+    if let Err(e) = fs::create_dir_all(&data_dir) { eprintln!("Cannot make data folder {}: {}", data_dir.display(), e); return 2; }
+    let looks_file = data_dir.join("looks.json");
+    let log_path = data_dir.join("events.log");
+    let state_file = data_dir.join("state.json");
+    let http_port: u16 = arg("port").and_then(|p| p.parse().ok()).or(ctl.http_port).unwrap_or(8080);
+    let node: String = arg("node").unwrap_or_else(|| "A".into()).to_uppercase().chars().take(1).collect();
+    let peer_url = arg("peer").map(|p| p.trim_end_matches('/').to_string());
+    if flag("backup") {
+        eprintln!("--backup is gone: run two copies with --node=A --peer=http://B:8080 and --node=B --peer=http://A:8080");
+        return 2;
+    }
+    let token = arg("token").or_else(|| std::env::var("LX_TOKEN").ok()).filter(|t| !t.is_empty());
+    let sim = flag("sim");
+    let bind_host = arg("host").unwrap_or_else(|| "0.0.0.0".into());
+
+    // ---------- engine ----------
+    let looks_state: Option<Value> = fs::read_to_string(&looks_file).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let persisted: Option<Value> = fs::read_to_string(&state_file).ok().and_then(|s| serde_json::from_str(&s).ok());
+    let mut engine = match Engine::new(&config, Box::new(now_ms), looks_state.as_ref()) {
+        Ok(e) => e,
+        Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; }
+    };
+    for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
+    let settings = Settings::from(&ctl.redundancy);
+    let peer = Peer::new(&node, &mut engine, raw.get("triggers").cloned().unwrap_or(json!({})), peer_url.is_none(), settings.clone(), persisted);
+    let universes: Vec<u16> = engine.spaces.values().flat_map(|s| s.universes.clone()).collect::<BTreeSet<_>>().into_iter().collect();
+
+    // ---------- sACN ----------
+    let (sender, receiver) = if flag("no-sacn") { (None, None) } else {
+        let base = ctl.sacn.source_name.clone().unwrap_or_else(|| "LX".into());
+        let base = base.strip_suffix("-Primary").unwrap_or(&base).to_string();
+        let unicast = arg("unicast").and_then(|a| a.parse::<Ipv4Addr>().ok());
+        let iface = arg("iface").and_then(|a| a.parse::<Ipv4Addr>().ok());
+        match SacnSender::new(&format!("{}-{}", base, node), unicast, iface) {
+            Ok(s) => { let r = SacnReceiver::start(&universes, s.cid); (Some(s), Some(r)) }
+            Err(e) => { eprintln!("sACN output could not start: {}", e); (None, None) }
+        }
+    };
+
+    let mut health = Map::new();
+    health.insert("started".into(), num(now_ms().floor()));
+    let log = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+    let server = Arc::new(Server {
+        core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
+        hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
+        peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
+        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, state_file,
+    });
+
+    // ---------- inputs ----------
+    let rt_port: u16 = arg("rosstalk").and_then(|p| p.parse().ok()).or(ctl.rosstalk_port).unwrap_or(7788);
+    let cl_port: u16 = arg("closures").and_then(|p| p.parse().ok()).or(ctl.closure_udp_port).unwrap_or(7789);
+    if !flag("no-rosstalk") { server.clone().start_rosstalk(rt_port); }
+    if !flag("no-closures") { server.clone().start_closures(cl_port); }
+
+    if sim && peer_url.is_none() {
+        let mut c = lock(&server.core);
+        c.e.log("system", json!({"message": "Simulation mode: starting looks from the station file, simulated light sensor"}));
+        simulation_start(&mut c.e, &raw);
+        let lux = c.e.spaces.values().find_map(|s| s.sensor.as_ref()).and_then(|x| x.lux).map(num).unwrap_or(Value::Null);
+        c.health.insert("sim".into(), json!({"sensor": "manual", "lux": lux}));
+    }
+
+    // ---------- threads ----------
+    if peer_url.is_some() { let s = server.clone(); std::thread::spawn(move || s.poll_loop()); }
+    { let s = server.clone(); std::thread::spawn(move || s.persist_loop()); }
+    let listener = match TcpListener::bind((bind_host.as_str(), http_port)) {
+        Ok(l) => l,
+        Err(e) => { eprintln!("Cannot listen on {}:{}: {}", bind_host, http_port, e); return 2; }
+    };
+    { let s = server.clone(); std::thread::spawn(move || {
+        for st in listener.incoming().flatten() { let s = s.clone(); std::thread::spawn(move || s.connection(st)); }
+    }); }
+    unsafe { signal(2, on_signal); signal(15, on_signal); }
+
+    let rel = config_path.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_else(|_| config_path.display().to_string());
+    let (sname, role) = { let c = lock(&server.core); (c.e.station.1.clone(), c.p.role.clone()) };
+    println!("{} {} (Rust), station {} ({}), copy {}{}", ctl.name.clone().unwrap_or_else(|| "Lighting controller".into()), VERSION, sname, rel, node,
+        peer_url.as_ref().map(|p| format!(", peer {}", p)).unwrap_or_else(|| ", no peer".into()));
+    println!("  Director panel   http://localhost:{}/", http_port);
+    println!("  Output monitor   http://localhost:{}/monitor", http_port);
+    println!("  Live feed        ws://localhost:{}/ws", http_port);
+    println!("  RossTalk TCP {}, closures UDP {}, sACN universes {}{}", rt_port, cl_port,
+        universes.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", "), if server.sender.lock().unwrap().is_some() { "" } else { " (sACN off)" });
+    let _ = std::io::stdout().flush();
+    lock(&server.core).e.log("system", json!({"message": format!("Started {} copy {} ({}){}{}", station_id.to_uppercase(), node, role,
+        peer_url.as_ref().map(|p| format!(", peer {}", p)).unwrap_or_default(), if sim { ", simulation" } else { "" })}));
+
+    server.main_loop();
+    0
+}
+
+impl Server {
+    // ---------- commands ----------
+    /// Every change goes through here: run on this copy if it leads, otherwise passed to the leader.
+    fn submit(&self, c: Value) -> Result<Value, String> {
+        let r = {
+            let mut g = lock(&self.core);
+            let core = &mut *g;
+            let r = core.p.submit(&mut core.e, c.clone());
+            if c["op"] == "sensor" && matches!(r, Submit::Done(_)) && core.p.role == "leader" {
+                core.health.insert("sensor".into(), json!({"at": num(now_ms().floor()), "space": c["space"]}));
+                if let Some(sim) = core.health.get_mut("sim") { sim["lux"] = c["lux"].clone(); }
+            }
+            r
+        };
+        match r {
+            Submit::Done(r) => r,
+            Submit::Proxy(body) => match self.post("/api/peer/apply", &body, 1500) {
+                Ok(v) if v.get("notLeader") != Some(&Value::Bool(true)) => Ok(v),
+                _ => { let mut g = lock(&self.core); let core = &mut *g; Ok(core.p.queue(&core.e, c)) }
+            },
+        }
+    }
+    fn post(&self, path: &str, body: &Value, timeout_ms: u64) -> Result<Value, String> {
+        match &self.peer_url { Some(u) => post_json(u, path, body, timeout_ms, self.token.as_deref()), None => Err("No peer configured".into()) }
+    }
+
+    // ---------- redundancy ----------
+    fn poll_loop(self: Arc<Self>) {
+        let every = Duration::from_millis(self.settings.poll_ms.max(20.0) as u64);
+        let sync_timeout = (self.settings.failover_ms / 2.0).max(300.0) as u64;
+        loop {
+            std::thread::sleep(every);
+            let body = { let mut g = lock(&self.core); let c = &mut *g; c.p.prepare_poll(&c.e) };
+            let Some(body) = body else { continue };
+            let t0 = now_ms();
+            let res = self.post("/api/peer/sync", &body, sync_timeout);
+            let rtt = now_ms() - t0;
+            let fwd = { let mut g = lock(&self.core); let c = &mut *g; c.p.on_poll(&mut c.e, &body, res, rtt); c.p.take_forwards(&c.e) };
+            for (id, b) in fwd {
+                let res = self.post("/api/peer/apply", &b, 1500);
+                let mut g = lock(&self.core); let c = &mut *g;
+                c.p.on_forward_result(&mut c.e, id, res);
+            }
+        }
+    }
+    fn handover(&self, by: String) -> Value {
+        let prep = { let c = lock(&self.core); c.p.prepare_handover(&c.e) };
+        let (term, body) = match prep { Ok(x) => x, Err(v) => return v };
+        let res = self.post("/api/peer/promote", &body, 3000);
+        let mut g = lock(&self.core); let c = &mut *g;
+        c.p.finish_handover(&mut c.e, term, res, &by)
+    }
+
+    /// Saves the live state so a copy that restarts alone comes back with its last look.
+    fn persist_loop(self: Arc<Self>) {
+        let mut last = String::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(1000));
+            let (body, key) = {
+                let c = lock(&self.core);
+                if c.p.role != "leader" { continue; }
+                let mut snap = c.e.export_state(false);
+                if let Some(sp) = snap.get_mut("spaces").and_then(|v| v.as_object_mut()) {
+                    for s in sp.values_mut() {
+                        if let Some(o) = s.as_object_mut() {
+                            o.remove("idleMs");
+                            o.insert("fadeRemainingMs".into(), json!(0));
+                            if let Some(t) = o.get("target").cloned() { o.insert("cur".into(), t); }
+                        }
+                    }
+                }
+                let key = json!({"node": self.node, "term": c.p.term, "state": snap}).to_string();
+                (json!({"node": self.node, "term": c.p.term, "savedAt": crate::util::iso(now_ms()), "state": snap}).to_string(), key)
+            };
+            if key == last { continue; }
+            last = key;
+            let tmp = self.state_file.with_extension("json.tmp");
+            if fs::write(&tmp, body).is_ok() { let _ = fs::rename(&tmp, &self.state_file); }
+        }
+    }
+
+    // ---------- network inputs ----------
+    fn input_error(&self, source: &str, e: &str) { lock(&self.core).e.log("error", json!({"source": source, "message": e})); }
+
+    fn start_rosstalk(self: Arc<Self>, port: u16) {
+        lock(&self.core).health.insert("rosstalk".into(), json!({"port": port, "clients": 0, "last": null, "lastText": null, "listening": false}));
+        let l = match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => l,
+            Err(e) => { lock(&self.core).health["rosstalk"]["error"] = json!(e.to_string()); self.input_error("rosstalk", &e.to_string()); return; }
+        };
+        lock(&self.core).health["rosstalk"]["listening"] = json!(true);
+        std::thread::spawn(move || for st in l.incoming().flatten() {
+            let s = self.clone();
+            std::thread::spawn(move || s.rosstalk_client(st));
+        });
+    }
+    fn rosstalk_client(&self, mut st: TcpStream) {
+        use std::io::Read;
+        let who = format!("rosstalk {}", st.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default());
+        let bump = |d: i64| { let mut c = lock(&self.core); let n = c.health["rosstalk"]["clients"].as_i64().unwrap_or(0) + d; c.health["rosstalk"]["clients"] = json!(n); };
+        bump(1);
+        let mut buf: Vec<u8> = vec![];
+        let mut tmp = [0u8; 4096];
+        'outer: loop {
+            let n = match st.read(&mut tmp) { Ok(0) | Err(_) => break, Ok(n) => n };
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 65536 { break; }
+            while let Some(i) = buf.iter().position(|b| *b == b'\r' || *b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..i]).into_owned();
+                let skip = if buf[i] == b'\r' { if i + 1 < buf.len() { if buf[i + 1] == b'\n' { 2 } else { 1 } } else { break } } else { 1 };
+                buf.drain(..i + skip);
+                {
+                    let mut c = lock(&self.core);
+                    c.health["rosstalk"]["last"] = num(now_ms().floor());
+                    c.health["rosstalk"]["lastText"] = json!(line.chars().take(80).collect::<String>());
+                }
+                if line.trim().is_empty() { continue; }
+                if let Err(e) = self.submit(json!({"op": "rosstalk", "text": line, "source": "rosstalk", "by": who, "broadcast": true})) { self.input_error("rosstalk", &e); }
+                if STOP.load(Ordering::SeqCst) { break 'outer; }
+            }
+        }
+        // a lone \r at the very end of the stream still ends a line
+        if buf.last() == Some(&b'\r') {
+            let line = String::from_utf8_lossy(&buf[..buf.len() - 1]).into_owned();
+            if !line.trim().is_empty() { let _ = self.submit(json!({"op": "rosstalk", "text": line, "source": "rosstalk", "by": who, "broadcast": true})); }
+        }
+        bump(-1);
+    }
+    fn start_closures(self: Arc<Self>, port: u16) {
+        lock(&self.core).health.insert("closures".into(), json!({"port": port, "last": null, "listening": false}));
+        let sock = (|| -> std::io::Result<UdpSocket> {
+            let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+            s.set_reuse_address(true)?;
+            s.bind(&socket2::SockAddr::from(std::net::SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)))?;
+            Ok(s.into())
+        })();
+        let sock = match sock { Ok(s) => s, Err(e) => { lock(&self.core).health["closures"]["error"] = json!(e.to_string()); return; } };
+        lock(&self.core).health["closures"]["listening"] = json!(true);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
+                let text = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                let mut parts = text.split_whitespace();
+                let (Some(word), Some(num_s), None) = (parts.next(), parts.next(), parts.next()) else { continue };
+                let state = match word.to_ascii_uppercase().as_str() { "CLOSE" => "close", "OPEN" => "open", _ => continue };
+                let Ok(n) = num_s.parse::<i64>() else { continue };
+                if !num_s.chars().all(|c| c.is_ascii_digit()) { continue; }
+                lock(&self.core).health["closures"]["last"] = num(now_ms().floor());
+                if let Err(e) = self.submit(json!({"op": "closure", "n": n, "state": state, "source": "closure", "by": format!("closure {}", from.ip()), "broadcast": true})) {
+                    self.input_error("closure", &e);
+                }
+            }
+        });
+    }
+
+    // ---------- feed messages ----------
+    fn hello(&self, c: &Core) -> Value {
+        let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
+            let id = s["id"].as_str().unwrap_or("");
+            let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch}))).collect()).unwrap_or_default();
+            json!({"id": id, "name": s["name"], "kind": s.get("kind").cloned().unwrap_or(Value::Null), "groups": groups, "cct": s.get("cct").cloned().unwrap_or(Value::Null)})
+        }).collect();
+        json!({"type": "hello", "protocol": 1, "controller": c.e.ctl.name, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
+            "role": c.p.role, "node": self.node, "spaces": spaces, "universes": self.universes})
+    }
+    fn levels(&self, c: &Core, with_universes: bool) -> Value {
+        let mut lv = c.e.group_levels();
+        for s in c.e.spaces.values() {
+            if let Some(o) = lv.get_mut(&s.id).and_then(|v| v.as_object_mut()) {
+                o.insert("look".into(), json!(s.look));
+                o.insert("onAir".into(), json!(s.on_air));
+                o.insert("fading".into(), json!(s.fading));
+                o.insert("chase".into(), json!(s.chase.as_ref().map(|x| x.name.clone())));
+            }
+        }
+        let seq = self.level_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut m = json!({"type": "levels", "seq": seq, "t": num(now_ms().floor()), "station": self.station_id, "spaces": lv});
+        if with_universes {
+            m["universes"] = Value::Object(c.e.outputs().iter().map(|(u, o)| (u.to_string(), json!({"priority": o.priority, "data": b64_encode(&o.data)}))).collect());
+        }
+        m
+    }
+    fn full_health(&self, c: &Core) -> Value {
+        let mut h = c.health.clone();
+        h.insert("station".into(), json!({"id": c.e.station.0, "name": c.e.station.1}));
+        h.insert("peer".into(), c.p.status(c.e.now()));
+        h.insert("uptimeSec".into(), num(((now_ms() - self.started) / 1000.0).round()));
+        h.insert("sacnOut".into(), match &*self.sender.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(s) => { let mut o = s.stats(); o["universes"] = json!(self.universes); o["source"] = json!(s.source_name); o }
+            None => json!({"disabled": true}),
+        });
+        h.insert("sacnIn".into(), match &self.receiver { Some(r) => {
+            let mut o = json!({"sources": r.seen()});
+            if let Some(e) = r.error.lock().unwrap().clone() { o["error"] = json!(e); }
+            o
+        } None => json!({"disabled": true}) });
+        h.insert("wsClients".into(), json!(self.hub.list()));
+        Value::Object(h)
+    }
+
+    // ---------- main loop ----------
+    fn main_loop(self: &Arc<Self>) {
+        let (mut last_levels, mut last_state, mut last_force, mut last_eval) = (0.0, 0.0, 0.0, 0.0);
+        loop {
+            if STOP.load(Ordering::SeqCst) { self.shutdown(); return; }
+            let t0 = std::time::Instant::now();
+            let now = now_ms();
+            let clients = !self.hub.is_empty();
+            let any_u = clients && self.hub.any_universes();
+            let (outputs, events, levels, state, looks) = {
+                let mut g = lock(&self.core);
+                let c = &mut *g;
+                let changed = c.e.tick();
+                if now - last_eval >= 100.0 { last_eval = now; c.p.evaluate(&mut c.e); }
+                let events: Vec<Value> = c.e.logs.drain(..).collect();
+                for ev in &events {
+                    if let Some(f) = c.log.as_mut() { let _ = writeln!(f, "{}", ev); }
+                    c.recent.push_back(ev.clone());
+                    if c.recent.len() > 500 { c.recent.pop_front(); }
+                }
+                if !events.is_empty() || c.e.changed || c.p.role_changed { c.state_dirty = true; }
+                c.e.changed = false;
+                c.p.role_changed = false;
+                let looks = if c.e.looks_dirty { c.e.looks_dirty = false; serde_json::to_string_pretty(&c.e.looks).ok() } else { None };
+                let levels = if clients && ((changed && now - last_levels >= 50.0) || now - last_levels >= 1000.0) {
+                    last_levels = now;
+                    Some((self.levels(c, false), if any_u { Some(self.levels(c, true)) } else { None }))
+                } else { None };
+                let state = if clients && ((c.state_dirty && now - last_state >= 250.0) || now - last_state >= 1000.0) {
+                    last_state = now; c.state_dirty = false;
+                    Some(json!({"type": "state", "state": c.e.state()}))
+                } else { None };
+                (c.e.outputs(), events, levels, state, looks)
+            };
+            if let Some(s) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let force = now - last_force > 1000.0;
+                s.send(&outputs, force);
+                if force { last_force = now; }
+            }
+            if let Some(l) = looks {
+                let tmp = self.looks_file.with_extension("json.tmp");
+                if fs::write(&tmp, l).is_ok() { let _ = fs::rename(&tmp, &self.looks_file); }
+            }
+            for ev in events { self.hub.broadcast(&json!({"type": "event", "event": ev}), |o| o.events); }
+            if let Some((plain, with_u)) = levels { self.hub.send_split(&plain, with_u.as_ref()); }
+            if let Some(st) = state { self.hub.broadcast(&st, |_| true); }
+            let spent = t0.elapsed();
+            if spent < Duration::from_millis(25) { std::thread::sleep(Duration::from_millis(25) - spent); }
+        }
+    }
+    fn shutdown(&self) {
+        let outputs = {
+            let mut c = lock(&self.core);
+            c.e.log("system", json!({"message": "Stopping"}));
+            let evs: Vec<Value> = c.e.logs.drain(..).collect();
+            if let Some(f) = c.log.as_mut() { for ev in evs { let _ = writeln!(f, "{}", ev); } }
+            c.e.outputs()
+        };
+        self.hub.close_all();
+        if let Some(s) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { s.close(&outputs.keys().copied().collect::<Vec<_>>()); }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    // ---------- HTTP ----------
+    fn connection(self: Arc<Self>, st: TcpStream) {
+        st.set_nodelay(true).ok();
+        st.set_read_timeout(Some(Duration::from_secs(60))).ok();
+        let Ok(rd) = st.try_clone() else { return };
+        let mut reader = BufReader::new(rd);
+        let mut w = st;
+        loop {
+            let req = match read_request(&mut reader) {
+                Ok(Some(r)) => r,
+                Ok(None) => return,
+                Err(e) => { let _ = write_response(&mut w, 400, "application/json", json!({"ok": false, "message": e.to_string()}).to_string().as_bytes(), false, &[]); return; }
+            };
+            if req.header("upgrade").is_some() { self.upgrade(req, w); return; }
+            let ka = req.keep_alive();
+            let (code, ctype, body, extra) = self.handle(&req);
+            let extra_ref: Vec<(&str, &str)> = extra.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            if write_response(&mut w, code, &ctype, &body, ka, &extra_ref).is_err() || !ka { return; }
+        }
+    }
+
+    fn upgrade(self: Arc<Self>, req: Request, mut st: TcpStream) {
+        let key = req.header("sec-websocket-key").map(String::from);
+        let is_ws = req.header("upgrade").map(|u| u.eq_ignore_ascii_case("websocket")).unwrap_or(false);
+        let Some(key) = key.filter(|_| is_ws && req.path == "/ws") else { let _ = st.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n"); return; };
+        let resp = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", ws::accept_key(&key));
+        if st.write_all(resp.as_bytes()).is_err() { return; }
+        let addr = st.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+        let Ok(id) = self.hub.add(&st, addr.clone()) else { return };
+        let first = { let c = lock(&self.core); vec![self.hello(&c), json!({"type": "state", "state": c.e.state()}), self.levels(&c, false)] };
+        for m in &first { self.hub.send(id, m); }
+        let me = self.clone();
+        ws::read_loop(st, &self.hub, id, move |msg| {
+            match msg["type"].as_str() {
+                Some("subscribe") => {
+                    me.hub.set_opts(id, |o| {
+                        if let Some(v) = msg.get("universes") { o.universes = truthy(v); }
+                        if let Some(v) = msg.get("events") { o.events = truthy(v); }
+                    });
+                    let wu = me.hub.opts(id).map(|o| o.universes).unwrap_or(false);
+                    let m = { let c = lock(&me.core); me.levels(&c, wu) };
+                    me.hub.send(id, &m);
+                }
+                Some("ping") => me.hub.send(id, &json!({"type": "pong", "t": num(now_ms().floor())})),
+                Some("hello") => {
+                    let name: String = msg["client"].as_str().map(String::from).unwrap_or_else(|| if msg["client"].is_null() { String::new() } else { msg["client"].to_string() }).chars().take(40).collect();
+                    me.hub.set_name(id, name.clone());
+                    lock(&me.core).e.log("ws-client", json!({"client": name, "addr": addr}));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    fn handle(&self, req: &Request) -> (u16, String, Vec<u8>, Vec<(&'static str, String)>) {
+        let json_out = |code: u16, v: Value| (code, "application/json".to_string(), v.to_string().into_bytes(), vec![]);
+        if req.method == "OPTIONS" {
+            return (204, "text/plain".into(), vec![], vec![("access-control-allow-headers", "content-type, authorization".into()), ("access-control-allow-methods", "GET, POST".into())]);
+        }
+        if let Some(rest) = req.path.strip_prefix("/api/") {
+            let writes = req.method == "POST" || matches!(rest, "fire" | "onair" | "panic" | "release" | "trim" | "chase" | "chase/stop");
+            if let Some(t) = &self.token {
+                let good = req.header("authorization") == Some(&format!("Bearer {}", t)) || req.q("token") == Some(t.as_str());
+                if writes && !good { return json_out(401, json!({"ok": false, "message": "Token required"})); }
+            }
+            let seg: Vec<&str> = rest.split('/').collect();
+            let body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
+            return match self.route(&req.method, &seg, req, &body) {
+                None => json_out(404, json!({"ok": false, "message": "No such API route"})),
+                Some(Ok(Reply::Text(t))) => (200, "text/plain; charset=utf-8".into(), t.into_bytes(), vec![]),
+                Some(Ok(Reply::Json(v))) => {
+                    let refused = v.get("ok") == Some(&Value::Bool(false)) && v.get("refused").map(truthy).unwrap_or(false);
+                    json_out(if refused { 409 } else { 200 }, v)
+                }
+                Some(Err(e)) => json_out(400, json!({"ok": false, "message": e})),
+            };
+        }
+        // static files
+        let mut p = if req.path == "/" { "/index.html".to_string() } else { req.path.clone() };
+        if p == "/monitor" { p = "/monitor.html".into(); }
+        if p.split(['/', '\\']).any(|s| s == "..") { return (403, "text/plain".into(), b"Forbidden".to_vec(), vec![]); }
+        let file = if p == "/engine.js" { self.root.join("src/engine.js") } else { self.root.join("public").join(p.trim_start_matches('/')) };
+        match fs::read(&file) {
+            Ok(data) => {
+                let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let mime = match ext { "html" => "text/html; charset=utf-8", "js" => "text/javascript; charset=utf-8", "css" => "text/css", "json" => "application/json",
+                    "svg" => "image/svg+xml", "png" => "image/png", _ => "application/octet-stream" };
+                (200, mime.into(), data, vec![])
+            }
+            Err(_) => (404, "text/plain".into(), b"Not found".to_vec(), vec![]),
+        }
+    }
+
+    fn route(&self, method: &str, seg: &[&str], req: &Request, b: &Value) -> Option<Out> {
+        let by = |d: &str| json!(s60(b.get("by"), d));
+        let qby = || json!(s60(req.q("by").map(|s| Value::String(s.into())).as_ref(), "companion"));
+        let panel_src = || json!(if b["source"] == "companion" { "companion" } else { "panel" });
+        let ov = || json!(truthy(&b["override"]));
+        let q1 = |k: &str| json!(req.q(k) == Some("1"));
+        let qs = |k: &str| req.q(k).map(|s| json!(s)).unwrap_or(Value::Null);
+        let hit = || self.hit_space.clone().map(Value::String).unwrap_or(Value::Null);
+        let sub = |c: Value| -> Option<Out> { Some(self.submit(c).map(Reply::Json)) };
+        Some(match (method, seg) {
+            ("GET", ["state"]) => {
+                let c = lock(&self.core);
+                let mut s = c.e.state();
+                s["node"] = json!(self.node);
+                s["peer"] = c.p.status(c.e.now());
+                ok(s)
+            }
+            ("GET", ["levels"]) => { let c = lock(&self.core); ok(self.levels(&c, req.q("universes") == Some("1"))) }
+            ("GET", ["health"]) => { let c = lock(&self.core); ok(self.full_health(&c)) }
+            ("GET", ["log"]) => {
+                let n = req.q("n").and_then(|n| n.parse::<usize>().ok()).unwrap_or(200).min(500);
+                let c = lock(&self.core);
+                let skip = c.recent.len().saturating_sub(n);
+                ok(Value::Array(c.recent.iter().skip(skip).cloned().collect()))
+            }
+            ("GET", ["config"]) => { let c = lock(&self.core); ok(self.hello(&c)) }
+            ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
+            ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
+
+            ("POST", ["spaces", id, "fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", json!(id)), ("look", b["look"].clone()), ("fade", b["fade"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "onair"]) => return sub(cmd(vec![("op", json!("onair")), ("space", json!(id)), ("on", json!(truthy(&b["on"]))), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "panic"]) => return sub(cmd(vec![("op", json!("panic")), ("space", json!(id)), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "release"]) => return sub(cmd(vec![("op", json!("release")), ("space", json!(id)), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["panic"]) => return sub(cmd(vec![("op", json!("panic")), ("space", json!("all")), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["release"]) => return sub(cmd(vec![("op", json!("release")), ("space", json!("all")), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "trim"]) => return sub(cmd(vec![("op", json!("trim")), ("space", json!(id)), ("group", b["group"].clone()), ("value", b["value"].clone()), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "cct"]) => return sub(cmd(vec![("op", json!("cct")), ("space", json!(id)), ("kelvin", b["kelvin"].clone()), ("by", by("panel"))])),
+            ("POST", ["cct"]) => return sub(cmd(vec![("op", json!("cctAll")), ("kelvin", b["kelvin"].clone()), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "sensor"]) => return sub(cmd(vec![("op", json!("sensor")), ("space", json!(id)), ("lux", b["lux"].clone()), ("by", by("sensor"))])),
+            ("POST", ["spaces", id, "sensor-mode"]) => {
+                let mode = cmd(vec![("auto", b["auto"].clone()), ("hold", b["hold"].clone()), ("trim", b["trim"].clone()), ("floor", b["floor"].clone()), ("ceiling", b["ceiling"].clone())]);
+                return sub(cmd(vec![("op", json!("sensorMode")), ("space", json!(id)), ("mode", mode), ("source", json!("panel")), ("override", ov()), ("by", by("panel"))]));
+            }
+            ("POST", ["spaces", id, "keep-on"]) => return sub(cmd(vec![("op", json!("keepOn")), ("space", json!(id)), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "link"]) => {
+                let to = if truthy(&b["to"]) { b["to"].clone() } else { Value::Null };
+                return sub(json!({"op": "link", "space": id, "to": to, "by": by("panel")}));
+            }
+            ("POST", ["spaces", id, "looks", lk, "save"]) => return sub(if truthy(&b["def"]) {
+                json!({"op": "saveLook", "space": id, "look": lk, "def": b["def"], "note": if truthy(&b["note"]) { b["note"].clone() } else { json!("") }, "by": by("panel")})
+            } else {
+                cmd(vec![("op", json!("saveCurrent")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("note", b["note"].clone()), ("by", by("panel"))])
+            }),
+            ("POST", ["spaces", id, "looks", lk, "capture"]) => {
+                let Some(rx) = &self.receiver else { return Some(Err("sACN input is off".into())) };
+                let us = { let c = lock(&self.core); match c.e.space(id) { Ok(s) => s.universes.clone(), Err(e) => return Some(Err(e)) } };
+                let frames: Map<String, Value> = rx.snapshot(&us).into_iter().map(|(u, f)| (u.to_string(), json!(b64_encode(&f)))).collect();
+                return sub(cmd(vec![("op", json!("capture")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("by", by("panel")), ("frames", Value::Object(frames))]));
+            }
+            ("POST", ["spaces", id, "looks", lk, "rollback"]) => return sub(cmd(vec![("op", json!("rollback")), ("space", json!(id)), ("look", json!(lk)), ("version", b["version"].clone()), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "chase"]) => return sub(cmd(vec![("op", json!("chase")), ("space", json!(id)), ("chase", b["chase"].clone()), ("loop", b["loop"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "chase", "stop"]) => return sub(cmd(vec![("op", json!("stopChase")), ("space", json!(id)), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
+            ("POST", ["closure", n]) => {
+                let n: f64 = n.parse().unwrap_or(f64::NAN);
+                return sub(json!({"op": "closure", "n": num(n), "state": if b["state"] == "open" { "open" } else { "close" }, "source": "closure", "by": by("closure-http")}));
+            }
+            ("POST", ["rosstalk"]) => {
+                let text = match &b["text"] { Value::String(s) => s.clone(), Value::Null => String::new(), v if !truthy(v) => String::new(), v => v.to_string() };
+                return sub(json!({"op": "rosstalk", "text": text, "source": "rosstalk", "by": by("rosstalk-http")}));
+            }
+
+            // copy to copy
+            ("POST", ["peer", "sync"]) => { let mut g = lock(&self.core); let c = &mut *g; ok(c.p.handle_sync(&mut c.e, b)) }
+            ("POST", ["peer", "apply"]) => { let mut g = lock(&self.core); let c = &mut *g; c.p.handle_apply(&mut c.e, b).map(Reply::Json) }
+            ("POST", ["peer", "promote"]) => { let mut g = lock(&self.core); let c = &mut *g; ok(c.p.handle_promote(&mut c.e, b)) }
+            ("POST", ["peer", "handover"]) => ok(self.handover(s60(b.get("by"), "panel"))),
+
+            // Companion-friendly GETs (Generic HTTP module, "GET" action): one URL per button.
+            ("GET", ["fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", qs("space")), ("look", qs("look")), ("override", q1("override")), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["onair"]) => return sub(cmd(vec![("op", json!("onair")), ("space", qs("space")), ("on", q1("on")), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["panic"]) => return sub(json!({"op": "panic", "space": req.q("space").filter(|s| !s.is_empty()).unwrap_or("all"), "source": "companion", "by": qby()})),
+            ("GET", ["release"]) => return sub(json!({"op": "release", "space": req.q("space").filter(|s| !s.is_empty()).unwrap_or("all"), "source": "companion", "by": qby()})),
+            ("GET", ["trim"]) => {
+                let step: f64 = req.q("step").filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(f64::NAN)).unwrap_or(0.0);
+                return sub(cmd(vec![("op", json!("trimStep")), ("space", qs("space")), ("group", qs("group")), ("step", num(step)), ("by", qby())]));
+            }
+            ("GET", ["chase"]) => {
+                let space = req.q("space").filter(|s| !s.is_empty()).map(|s| json!(s)).unwrap_or_else(hit);
+                let lp = if req.has("loop") { q1("loop") } else { Value::Null };
+                return sub(cmd(vec![("op", json!("chase")), ("space", space), ("chase", qs("chase")), ("override", q1("override")), ("loop", lp), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["chase", "stop"]) => {
+                let space = req.q("space").filter(|s| !s.is_empty()).map(|s| json!(s)).unwrap_or_else(hit);
+                return sub(cmd(vec![("op", json!("stopChase")), ("space", space), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["companion", id]) => {
+                let st = lock(&self.core).e.state();
+                let Some(s) = st["spaces"].as_array().and_then(|a| a.iter().find(|x| x["id"] == *id)).cloned() else { return Some(Err("Unknown space".into())) };
+                let label = if truthy(&s["panic"]) { "WORK LIGHT".to_string() } else { s["lookLabel"].as_str().filter(|l| !l.is_empty()).unwrap_or("Off").to_string() };
+                let air = if truthy(&s["onAir"]) { " · ON AIR" } else { "" };
+                let rem = s["chase"].get("remainingSec").filter(|v| !v.is_null()).map(|v| format!(" · {}s", v)).unwrap_or_default();
+                Ok(Reply::Text(format!("{}{}{}", label, air, rem)))
+            }
+            ("GET", ["companion-peer"]) => {
+                let c = lock(&self.core);
+                let st = c.p.status(c.e.now());
+                Ok(Reply::Text(if truthy(&st["standalone"]) { format!("{} single", self.node) } else {
+                    let peer = if truthy(&st["peer"]["ok"]) { st["peer"]["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("?").to_string() } else { "DOWN".into() };
+                    format!("{} {} · peer {}", self.node, st["role"].as_str().unwrap_or("").to_uppercase(), peer)
+                }))
+            }
+            _ => return None,
+        })
+    }
+}

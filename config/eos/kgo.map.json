@@ -1,0 +1,236 @@
+{
+  "_about": "Which Eos cue becomes which KGOLX look, and which Eos effect becomes which hit, for the KGO main studio. tools/eos-import.js reads this with the show's ASCII export and rewrites the main space of config/stations/kgo.json. A cue is \"list/cue\"; a list of cues is layered like Eos faders (the later cue takes the channels its list holds). Edit this file, not the station file, then rerun the importer.",
+  "station": "kgo",
+  "space": "main",
+  "showName": "KGO_Studio_022024.asc",
+  "universes": {
+    "1": "House lighting (direct dimmers)",
+    "2": "Talent lighting",
+    "3": "Set lighting",
+    "4": "Overflow"
+  },
+  "dayparts": [
+    "am",
+    "midday",
+    "pm",
+    "pm2",
+    "night"
+  ],
+  "specials": [
+    "atg",
+    "dubs",
+    "election",
+    "bth",
+    "promo",
+    "interview"
+  ],
+  "looks": {
+    "am": {
+      "cue": [
+        "132/1",
+        "6/1"
+      ],
+      "label": "Morning",
+      "why": "Eos macro 70 Morning: list 132 cue 1 and list 6 cue 1"
+    },
+    "midday": {
+      "cue": "133/1",
+      "label": "Midday",
+      "why": "Eos macro 71 Midday: list 133 cue 1"
+    },
+    "pm": {
+      "cue": [
+        "35/2",
+        "6/3"
+      ],
+      "label": "Afternoon",
+      "why": "Eos macro 72 Afternoon: list 35 cue 2 and list 6 cue 3"
+    },
+    "pm2": {
+      "cue": "35/3",
+      "label": "Afternoon 2",
+      "why": "Eos macro 73 Afternoon 2: list 35 cue 3"
+    },
+    "night": {
+      "cue": "35/4",
+      "label": "Night",
+      "why": "Eos macro 74 Night: list 35 cue 4"
+    },
+    "interview": {
+      "cue": "32/1",
+      "label": "Interview",
+      "why": "List 32 INTD Base Look (INTD is the interview set); no macro fires it",
+      "ask": "no Eos macro fires INTD Base Look; is it the interview look?"
+    },
+    "atg": {
+      "cue": [
+        "35/4",
+        "1/49"
+      ],
+      "label": "ATG",
+      "why": "Eos macro 49 ATG: cue 49 on the main list, built over Night",
+      "ask": "the specials run on the main playback over whatever daypart is up; I built them over Night. Should any sit over another daypart?"
+    },
+    "dubs": {
+      "cue": [
+        "35/4",
+        "1/50.1"
+      ],
+      "label": "Dubs ATG",
+      "why": "Eos macro 50 DUBS ATG: cue 50.1 on the main list, built over Night"
+    },
+    "election": {
+      "cue": [
+        "35/4",
+        "1/600"
+      ],
+      "label": "Election",
+      "why": "Eos macro 600 ELECTION: cue 600 on the main list, built over Night"
+    },
+    "bth": {
+      "cue": [
+        "35/4",
+        "1/100"
+      ],
+      "label": "BTH",
+      "why": "Eos macro 99 BTH: cue 100 on the main list, built over Night"
+    },
+    "promo": {
+      "cue": [
+        "35/4",
+        "1/10"
+      ],
+      "label": "Promo",
+      "why": "Eos macro 10 PROMO: cue 10 on the main list, built over Night"
+    },
+    "off": {
+      "groups": {},
+      "label": "Off",
+      "fade": 5
+    },
+    "work": {
+      "groups": {
+        "work_lights": 100
+      },
+      "label": "Work light",
+      "fade": 0
+    }
+  },
+  "groupNames": {
+    "69": "work_lights"
+  },
+  "hits": {
+    "niners": {
+      "label": "49ers win",
+      "kind": "palettes",
+      "effect": "91",
+      "base": [
+        "35/4",
+        "1/49"
+      ],
+      "fade": 0,
+      "hold": 0.5,
+      "runSec": 20,
+      "returnFadeSec": 2,
+      "why": "Effect 91 ATG FX 49rs (macro ATG FX 49rs): palettes 901 gold and 902 alternating, on the ATG look. Eos gives the steps no time, so each holds half a second."
+    },
+    "warriors": {
+      "label": "Warriors win",
+      "kind": "palettes",
+      "effect": "92",
+      "base": [
+        "35/4",
+        "1/50.1"
+      ],
+      "runSec": 20,
+      "returnFadeSec": 2,
+      "why": "Effect 92 Warriors ATF FX (macro ATG FX Warriors): palettes 903 and 904, one-second crossfades, on the Dubs ATG look."
+    },
+    "disco": {
+      "label": "ATG disco",
+      "kind": "rainbow",
+      "effect": "917",
+      "effectChannelsFrom": "900/49.9",
+      "base": [
+        "35/4",
+        "1/49"
+      ],
+      "cycleSec": 3,
+      "loop": true,
+      "returnFadeSec": 2,
+      "why": "Cue 49.9 ATG DISCO runs effect 917 Rainbow RGB on its fixtures; six hues stand in for the rainbow."
+    },
+    "flash": {
+      "label": "Promo flash",
+      "kind": "flash",
+      "effect": "32",
+      "effectChannelsFrom": "1/10.2",
+      "base": [
+        "35/4",
+        "1/10"
+      ],
+      "fade": 0,
+      "hold": 0.5,
+      "runSec": 10,
+      "returnFadeSec": 1,
+      "why": "Cue 10.2 ATG PROMO DISCO runs effect 32: its fixtures flash off and back every half second."
+    }
+  },
+  "triggers": {
+    "rosstalk": {
+      "macro on STUDIO_A-DUBS": {
+        "space": "main",
+        "look": "dubs"
+      },
+      "macro on STUDIO_A-BTH": {
+        "space": "main",
+        "look": "bth"
+      },
+      "macro on STUDIO_A-HIT1": {
+        "space": "main",
+        "chase": "niners"
+      },
+      "macro on STUDIO_A-HIT2": {
+        "space": "main",
+        "chase": "warriors"
+      },
+      "macro on STUDIO_A-HIT3": {
+        "space": "main",
+        "chase": "disco"
+      },
+      "macro on STUDIO_A-HIT4": {
+        "space": "main",
+        "chase": "flash"
+      },
+      "macro on STUDIO_A-PM2": {
+        "space": "main",
+        "look": "pm2"
+      },
+      "macro on STUDIO_A-PROMO": {
+        "space": "main",
+        "look": "promo"
+      }
+    },
+    "closures": {
+      "5": {
+        "space": "main",
+        "chase": "niners",
+        "_note": "placeholder input"
+      }
+    }
+  },
+  "removeTriggers": {
+    "rosstalk": [
+      "macro on STUDIO_A-VALK"
+    ]
+  },
+  "simulationLook": "night",
+  "questions": [
+    "Green screen and interview: the show patches the chroma set (group 67) and the INTD sets (group 75) inside universes 2 and 3 with the anchor desk, while KGOLX has them as their own spaces on universes 5 and 6. Keep them inside Studio, or repatch them onto their own universes?",
+    "Weekend: macros 75, 76 and 78 run list 140, which holds only talent and set channels, over whatever is up. Which daypart should the weekend looks sit on?",
+    "Universe 1: every full base look runs all 511 house dimmers. Should Off leave the house dimmers alone?",
+    "Valkyries: there is no Valkyries cue or effect in the show, so that look and its switcher macro are out until you name one.",
+    "Work lights: the ASCII export carries no show control or real time clock events, so the weekly on and off times aren't in it. They need reading off the console (Setup, Show Control) or from you."
+  ],
+  "name": "Studio"
+}

@@ -1,0 +1,619 @@
+// Core engine: looks, fades, on-air lockout, work light (panic), timed shutoff, rooftop sensor,
+// green screen trims, color temperature, versioned looks with rollback, and chases (the main studio's "hits").
+// Pure JavaScript with no Node imports, so the same file runs in the browser demo.
+
+import { checkStation, resolvePanel } from './station.js';
+
+export const SOURCES_ALLOWED_ON_AIR = new Set(['rosstalk', 'gpi', 'cc', 'closure', 'rundown', 'shutoff', 'system']);
+
+export function parseChannels(spec) {
+  if (Array.isArray(spec)) return spec.flatMap(parseChannels);
+  if (typeof spec === 'number') return [spec];
+  const out = [];
+  for (const part of String(spec).split(',')) {
+    const m = part.trim().match(/^(\d+)(?:-(\d+))?(?:\/(\d+))?$/);
+    if (!m) throw new Error(`Bad channel list: ${part}`);
+    const a = +m[1], b = m[2] ? +m[2] : a, step = m[3] ? +m[3] : 1;
+    for (let c = a; c <= b; c += step) {
+      if (c < 1 || c > 512) throw new Error(`Channel out of range: ${c}`);
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const round1 = v => Math.round(v * 10) / 10;
+
+// Piecewise-linear on log10(lux + 1), so dusk and night get most of the resolution.
+export function luxToLevel(curve, lux) {
+  const x = Math.log10(Math.max(0, lux) + 1);
+  const pts = curve.map(([l, v]) => [Math.log10(l + 1), v]);
+  if (x <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (x <= pts[i][0]) {
+      const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+      return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+
+export class Engine {
+  constructor(config, opts = {}) {
+    this.config = config;
+    this.ctl = config.controller || {};
+    // Station profile: which station this file is for, checked before anything runs.
+    const chk = checkStation(config);
+    if (chk.errors.length) throw new Error(`Station file has ${chk.errors.length} problem${chk.errors.length > 1 ? 's' : ''}:\n  ${chk.errors.join('\n  ')}`);
+    this.warnings = chk.warnings;
+    this.station = { id: config.station?.id || 'default', name: config.station?.name || this.ctl.name || 'Studio' };
+    this.panel = resolvePanel(config);
+    this.now = opts.now || (() => Date.now());
+    this.onLog = opts.onLog || (() => {});
+    this.onChange = opts.onChange || (() => {});
+    this.persist = opts.persist || (() => {});
+    // Redundancy: 'leader' sends at the space priority, 'follower' at the backup priority, 'syncing' sends nothing.
+    this.outputRole = opts.outputRole || 'leader';
+    this.passive = false; // a follower mirrors the leader: no sensor or shutoff decisions of its own
+    this.looksTag = '';      // fingerprint of the saved looks, so a peer knows when to resend them
+    this.spaces = new Map();
+    this.looks = {};          // looks[space][name] = {versions:[{v, at, by, note, def}], current}
+    this.health = {};
+    const saved = opts.looksState || {};
+    for (const cfg of config.spaces) this._addSpace(cfg, saved[cfg.id] || {});
+    this._updateLooksTag();
+    this._lastTick = this.now();
+  }
+
+  _addSpace(cfg, savedLooks) {
+    const groups = {};
+    const universes = new Set();
+    for (const [g, def] of Object.entries(cfg.groups || {})) {
+      // A group may name its own universe; otherwise it uses the space's "universe".
+      const u = Number(def.u ?? cfg.universe);
+      if (!Number.isInteger(u) || u < 1 || u > 63999) throw new Error(`Space ${cfg.id}, group ${g}: no valid universe (set "u" on the group or "universe" on the space)`);
+      groups[g] = { u, ch: parseChannels(def.ch) };
+      universes.add(u);
+    }
+    const buf = () => Object.fromEntries([...universes].map(u => [u, new Float32Array(512)]));
+    const S = {
+      cfg, id: cfg.id, groups, universes: [...universes],
+      look: null, onAir: false, panic: false, linkedTo: null,
+      cur: buf(), from: buf(), target: buf(), fadeStart: 0, fadeMs: 0, fading: false,
+      trims: Object.fromEntries(Object.keys(cfg.trims || {}).map(k => [k, 0])),
+      cct: cfg.cct ? cfg.cct.default : null,
+      sensor: cfg.sensor ? { auto: false, lux: null, smooth: null, hold: false, trim: 0, floor: cfg.sensor.floor ?? 0, ceiling: cfg.sensor.ceiling ?? 100, level: null, applied: null } : null,
+      lastActivity: this.now(), shutoffWarned: false,
+      chase: null, // {name, step, stepAt, startedAt, endsAt, loop, prevLook, source, by}
+    };
+    this.spaces.set(cfg.id, S);
+    this.looks[cfg.id] = {};
+    for (const [name, def] of Object.entries(cfg.looks || {})) {
+      this.looks[cfg.id][name] = savedLooks[name] || { current: 1, versions: [{ v: 1, at: new Date(this.now()).toISOString(), by: 'config', note: 'From config', def }] };
+    }
+    // looks saved at runtime that are not in config
+    for (const [name, rec] of Object.entries(savedLooks)) if (!this.looks[cfg.id][name]) this.looks[cfg.id][name] = rec;
+  }
+
+  // ---------- helpers ----------
+  space(id) {
+    const S = this.spaces.get(id);
+    if (!S) throw new Error(`Unknown space: ${id}`);
+    return S;
+  }
+  lookDef(spaceId, name) {
+    const rec = this.looks[spaceId]?.[name];
+    if (!rec) return null;
+    return rec.versions.find(v => v.v === rec.current).def;
+  }
+  _updateLooksTag() {
+    // FNV-1a over the looks as JSON: cheap, and only compared for equality.
+    const str = JSON.stringify(this.looks);
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+    this.looksTag = h.toString(16).padStart(8, '0') + ':' + str.length;
+  }
+  log(type, data) {
+    const entry = { t: new Date(this.now()).toISOString(), type, ...data };
+    this.onLog(entry);
+    return entry;
+  }
+  _touch(S) { S.lastActivity = this.now(); S.shutoffWarned = false; }
+
+  // ---------- rendering a look to channel levels (0-255) ----------
+  _render(S, def, { mods = true } = {}) {
+    const out = Object.fromEntries(S.universes.map(u => [u, new Float32Array(512)]));
+    if (!def) return out;
+    this._applyDef(S, def, out, { mods });
+    return out;
+  }
+  // Write a look (or one chase step) into out. Only the groups and channels it names are touched.
+  _applyDef(S, def, out, { mods = true, cct = true } = {}) {
+    const trimMult = g => (mods && g in S.trims ? (100 + S.trims[g]) / 100 : 1);
+    let any = false;
+    for (const [g, pct] of Object.entries(def.groups || {})) {
+      const grp = S.groups[g];
+      if (!grp) continue;
+      const v = clamp(pct * trimMult(g), 0, 100) * 2.55;
+      for (const c of grp.ch) out[grp.u][c - 1] = v;
+      if (pct > 0) any = true;
+    }
+    for (const [key, pct] of Object.entries(def.channels || {})) {
+      const [u, c] = key.split('/').map(Number);
+      if (!out[u]) out[u] = new Float32Array(512);
+      out[u][c - 1] = clamp(pct, 0, 100) * 2.55;
+      if (pct > 0) any = true;
+    }
+    if (mods && cct && any && S.cfg.cct && S.cct != null) {
+      const { group, min, max } = S.cfg.cct;
+      const grp = S.groups[group];
+      const f = clamp((S.cct - min) / (max - min), 0, 1);
+      if (grp) for (const c of grp.ch) out[grp.u][c - 1] = f * 255;
+    }
+    return any;
+  }
+
+  _presetsByLevel(S) {
+    return (S.cfg.presets || []).map(n => ({ n, def: this.lookDef(S.id, n) })).filter(p => p.def && p.def.level != null).sort((a, b) => b.def.level - a.def.level);
+  }
+
+  // Rooftop: blend between the two presets that bracket the wanted level.
+  _renderLevel(S, level) {
+    const ps = this._presetsByLevel(S);
+    if (!ps.length) return this._render(S, null);
+    let hi = ps[0], lo = ps[ps.length - 1];
+    for (let i = 0; i < ps.length - 1; i++) {
+      if (level <= ps[i].def.level && level >= ps[i + 1].def.level) { hi = ps[i]; lo = ps[i + 1]; break; }
+    }
+    const A = this._render(S, hi.def), B = this._render(S, lo.def);
+    if (level >= ps[0].def.level) { // above the top preset: scale it up
+      const k = level / ps[0].def.level;
+      for (const u of Object.keys(A)) for (let i = 0; i < 512; i++) A[u][i] = Math.min(255, A[u][i] * (this._isIntensity(S, u, i) ? k : 1));
+      return A;
+    }
+    if (level <= ps[ps.length - 1].def.level) { // below the lowest preset: scale it down
+      const k = level / ps[ps.length - 1].def.level;
+      for (const u of Object.keys(B)) for (let i = 0; i < 512; i++) B[u][i] = B[u][i] * (this._isIntensity(S, u, i) ? k : 1);
+      return B;
+    }
+    const t = hi.def.level === lo.def.level ? 1 : (level - lo.def.level) / (hi.def.level - lo.def.level);
+    const out = {};
+    for (const u of Object.keys(A)) {
+      out[u] = new Float32Array(512);
+      for (let i = 0; i < 512; i++) out[u][i] = B[u][i] + (A[u][i] - B[u][i]) * t;
+    }
+    return out;
+  }
+  _isIntensity(S, u, i) {
+    const cctGrp = S.cfg.cct && S.groups[S.cfg.cct.group];
+    return !(cctGrp && cctGrp.u == u && cctGrp.ch.includes(i + 1));
+  }
+
+  _computeTarget(S) {
+    if (S.panic) return this._render(S, this.lookDef(S.id, 'work') || { groups: {} }, { mods: false });
+    if (S.chase) {
+      // A chase step sits on top of the look that was up before: groups the step names are replaced,
+      // everything else (talent light, for instance) stays as the look had it.
+      const base = S.chase.prevLook && S.chase.prevLook !== 'auto' ? this.lookDef(S.id, S.chase.prevLook) : null;
+      const out = this._render(S, base);
+      const step = this.chaseDef(S.id, S.chase.name)?.steps[S.chase.step];
+      if (step) this._applyDef(S, step, out, { cct: false });
+      return out;
+    }
+    if (S.sensor && S.sensor.auto && S.sensor.level != null) return this._renderLevel(S, S.sensor.level);
+    const def = S.look ? this.lookDef(S.id, S.look) : null;
+    if (S.sensor && def && def.level != null && S.sensor.trim) {
+      return this._renderLevel(S, clamp(def.level + S.sensor.trim, 0, 100));
+    }
+    return this._render(S, def);
+  }
+
+  _retarget(S, fadeSec) {
+    const tgt = this._computeTarget(S);
+    for (const u of S.universes) {
+      S.from[u].set(S.cur[u]);
+      S.target[u].set(tgt[u] || new Float32Array(512));
+    }
+    S.fadeStart = this.now();
+    S.fadeMs = Math.max(0, (fadeSec ?? this.ctl.defaultFadeSec ?? 3) * 1000);
+    S.fading = true;
+    if (S.fadeMs === 0) this._step(S, this.now());
+    this.onChange('space', S.id);
+  }
+
+  _step(S, now) {
+    if (!S.fading) return false;
+    const t = S.fadeMs === 0 ? 1 : clamp((now - S.fadeStart) / S.fadeMs, 0, 1);
+    for (const u of S.universes) {
+      const a = S.from[u], b = S.target[u], c = S.cur[u];
+      for (let i = 0; i < 512; i++) c[i] = a[i] + (b[i] - a[i]) * t;
+    }
+    if (t >= 1) S.fading = false;
+    return true;
+  }
+
+  // ---------- actions ----------
+  fire(spaceId, look, { source = 'api', by = source, fade, override = false, _linked = false } = {}) {
+    const S = this.space(spaceId);
+    const def = this.lookDef(spaceId, look);
+    if (!def) throw new Error(`Unknown look "${look}" for ${S.cfg.name}`);
+    if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
+      this.log('refused', { space: spaceId, look, source, by, reason: 'on-air lockout' });
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Fire from the control room, or confirm the override.` };
+    }
+    const stoppedChase = S.chase ? S.chase.name : null;
+    S.chase = null;
+    S.look = look;
+    if (S.sensor) S.sensor.auto = false;
+    this._touch(S);
+    this._retarget(S, fade ?? def.fade);
+    if (stoppedChase) this.log('chase-stop', { space: spaceId, chase: stoppedChase, reason: `look ${look} fired`, source, by });
+    this.log('fire', { space: spaceId, look, source, by, version: this.looks[spaceId][look].current, ...(override ? { override: true } : {}), ...(S.panic ? { note: 'work light still on: look will show on release' } : {}) });
+    if (S.linkedTo && !_linked) {
+      const L = this.spaces.get(S.linkedTo);
+      if (L && this.lookDef(L.id, look)) this.fire(L.id, look, { source, by, fade, override, _linked: true });
+    }
+    return { ok: true, space: spaceId, look };
+  }
+
+  panic(target = 'all', { by = 'api', source = 'api' } = {}) {
+    const list = target === 'all' ? [...this.spaces.values()] : [this.space(target)];
+    const stopped = [];
+    for (const S of list) {
+      if (S.chase) { stopped.push(`${S.id}:${S.chase.name}`); S.look = S.chase.prevLook; S.chase = null; }
+      S.panic = true; this._touch(S); this._retarget(S, 0);
+    }
+    this.log('panic', { space: target, by, source, ...(stopped.length ? { chasesStopped: stopped } : {}) });
+    return { ok: true };
+  }
+  release(target = 'all', { by = 'api', source = 'api' } = {}) {
+    const list = target === 'all' ? [...this.spaces.values()] : [this.space(target)];
+    for (const S of list) { if (!S.panic) continue; S.panic = false; this._touch(S); this._retarget(S, this.ctl.defaultFadeSec ?? 3); }
+    this.log('release', { space: target, by, source });
+    return { ok: true };
+  }
+  setOnAir(spaceId, on, { by = 'api', source = 'api' } = {}) {
+    const S = this.space(spaceId);
+    S.onAir = !!on; this._touch(S);
+    this.log('onair', { space: spaceId, on: S.onAir, by, source });
+    this.onChange('space', spaceId);
+    return { ok: true, onAir: S.onAir };
+  }
+  setLink(spaceId, otherId, { by = 'api' } = {}) {
+    const S = this.space(spaceId);
+    if (otherId) this.space(otherId);
+    S.linkedTo = otherId || null;
+    this.log('link', { space: spaceId, linkedTo: S.linkedTo, by });
+    this.onChange('space', spaceId);
+    return { ok: true };
+  }
+  setTrim(spaceId, group, value, { by = 'api' } = {}) {
+    const S = this.space(spaceId);
+    if (!(group in S.trims)) throw new Error(`${S.cfg.name} has no trim "${group}"`);
+    S.trims[group] = clamp(Number(value), -50, 50);
+    this._touch(S); this._retarget(S, 0.3);
+    this.log('trim', { space: spaceId, group, value: S.trims[group], by });
+    return { ok: true, value: S.trims[group] };
+  }
+  setCct(spaceId, kelvin, { by = 'api' } = {}) {
+    const S = this.space(spaceId);
+    if (!S.cfg.cct) throw new Error(`${S.cfg.name} has no color temperature control`);
+    S.cct = Math.round(clamp(Number(kelvin), S.cfg.cct.min, S.cfg.cct.max));
+    this._touch(S); this._retarget(S, 1);
+    this.log('cct', { space: spaceId, kelvin: S.cct, by });
+    return { ok: true, kelvin: S.cct };
+  }
+  // match every space that has CCT control to one target
+  setCctAll(kelvin, opts = {}) {
+    for (const S of this.spaces.values()) if (S.cfg.cct) this.setCct(S.id, kelvin, opts);
+    return { ok: true };
+  }
+  touch(spaceId, { by = 'api' } = {}) {
+    const S = this.space(spaceId); this._touch(S);
+    this.log('keep-on', { space: spaceId, by });
+    this.onChange('space', spaceId);
+    return { ok: true };
+  }
+
+  // ---------- chases (the "hits" bank) ----------
+  chaseDef(spaceId, name) { return this.space(spaceId).cfg.chases?.[name] || null; }
+  _stepMs(step) { return Math.max(50, ((step.fade ?? 0) + (step.hold ?? 0.5)) * 1000); }
+
+  fireChase(spaceId, name, { source = 'api', by = source, override = false, loop } = {}) {
+    const S = this.space(spaceId);
+    const def = this.chaseDef(spaceId, name);
+    if (!def || !def.steps?.length) throw new Error(`Unknown chase "${name}" for ${S.cfg.name}`);
+    if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
+      this.log('refused', { space: spaceId, chase: name, source, by, reason: 'on-air lockout' });
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Fire from the control room, or confirm the override.` };
+    }
+    if (S.panic) {
+      this.log('refused', { space: spaceId, chase: name, source, by, reason: 'work light on' });
+      return { ok: false, refused: 'work light', message: `${S.cfg.name} has the work light on. Release it first.` };
+    }
+    const now = this.now();
+    const doLoop = loop ?? !!def.loop;
+    const prevLook = S.chase ? S.chase.prevLook : S.look; // a hit fired over a hit still returns to the look underneath
+    S.chase = { name, step: 0, stepAt: now, startedAt: now, endsAt: doLoop ? null : now + (def.runSec ?? 20) * 1000, loop: doLoop, prevLook, source, by };
+    if (S.sensor) S.sensor.auto = false;
+    this._touch(S);
+    this._retarget(S, def.steps[0].fade ?? 0);
+    this.log('chase', { space: spaceId, chase: name, loop: doLoop, runSec: doLoop ? null : def.runSec ?? 20, returnTo: prevLook, source, by, ...(override ? { override: true } : {}) });
+    return { ok: true, space: spaceId, chase: name, loop: doLoop };
+  }
+
+  stopChase(spaceId, { source = 'api', by = source, override = false, reason = 'stopped' } = {}) {
+    const S = this.space(spaceId);
+    if (!S.chase) return { ok: true, running: false };
+    if (S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
+      this.log('refused', { space: spaceId, chase: S.chase.name, action: 'stop', source, by, reason: 'on-air lockout' });
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air. Stop it from the control room, or confirm the override.` };
+    }
+    const { name, prevLook } = S.chase;
+    const def = this.chaseDef(spaceId, name);
+    S.chase = null;
+    S.look = prevLook;
+    this._touch(S);
+    this._retarget(S, def?.returnFadeSec ?? 2);
+    this.log('chase-stop', { space: spaceId, chase: name, reason, returnTo: prevLook, source, by });
+    return { ok: true, running: false, returnTo: prevLook };
+  }
+
+  // Advance a running chase. The timeline is fixed by the start time, so two copies stay in step.
+  _advanceChase(S, now) {
+    const c = S.chase;
+    if (!c) return;
+    const def = this.chaseDef(S.id, c.name);
+    if (!def) { S.chase = null; return; }
+    if (!this.passive && c.endsAt != null && now >= c.endsAt) {
+      this.stopChase(S.id, { source: 'system', by: 'chase timer', reason: 'run time over' });
+      return;
+    }
+    let moved = false, guard = 0;
+    while (now >= c.stepAt + this._stepMs(def.steps[c.step]) && guard++ < 1000) {
+      c.stepAt += this._stepMs(def.steps[c.step]);
+      c.step = (c.step + 1) % def.steps.length;
+      moved = true;
+    }
+    if (moved) {
+      // the step's fade starts at its place on the timeline, not at whichever tick noticed it
+      this._retarget(S, def.steps[c.step].fade ?? 0);
+      S.fadeStart = Math.min(now, c.stepAt);
+      this._step(S, now);
+    }
+  }
+
+  // rooftop sensor
+  sensorReading(spaceId, lux) {
+    const S = this.space(spaceId);
+    if (!S.sensor) throw new Error(`${S.cfg.name} has no light sensor`);
+    S.sensor.lux = Math.max(0, Number(lux));
+    if (S.sensor.smooth == null) S.sensor.smooth = S.sensor.lux;
+    this.health.sensor = { at: this.now(), space: spaceId };
+    return { ok: true };
+  }
+  setSensorMode(spaceId, { auto, hold, trim, floor, ceiling } = {}, { by = 'api', source = 'api', override = false } = {}) {
+    const S = this.space(spaceId);
+    if (!S.sensor) throw new Error(`${S.cfg.name} has no light sensor`);
+    if (auto !== undefined && S.onAir && !SOURCES_ALLOWED_ON_AIR.has(source) && !override) {
+      return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} is on air.` };
+    }
+    if (auto !== undefined) { S.sensor.auto = !!auto; if (auto) S.look = 'auto'; }
+    if (hold !== undefined) S.sensor.hold = !!hold;
+    if (trim !== undefined) S.sensor.trim = clamp(Number(trim), -30, 30);
+    if (floor !== undefined) S.sensor.floor = clamp(Number(floor), 0, 100);
+    if (ceiling !== undefined) S.sensor.ceiling = clamp(Number(ceiling), 0, 100);
+    this._touch(S);
+    this._updateSensorLevel(S, true);
+    S.sensor.applied = S.sensor.level;
+    this._retarget(S, 1);
+    this.log('sensor', { space: spaceId, auto: S.sensor.auto, hold: S.sensor.hold, trim: S.sensor.trim, floor: S.sensor.floor, ceiling: S.sensor.ceiling, by });
+    return { ok: true };
+  }
+  _updateSensorLevel(S, force = false) {
+    const s = S.sensor;
+    if (!s || s.smooth == null) return false;
+    if (s.hold && !force && s.level != null) return false;
+    const base = luxToLevel(S.cfg.sensor.curve, s.smooth);
+    s.level = clamp(clamp(base + s.trim, s.floor, s.ceiling), 0, 100);
+    return true;
+  }
+
+  // ---------- versioned looks ----------
+  saveLook(spaceId, name, def, { by = 'api', note = '' } = {}) {
+    const S = this.space(spaceId);
+    if (!/^[a-z0-9_-]{1,32}$/i.test(name)) throw new Error('Look names are letters, numbers, - and _ (32 max)');
+    const rec = this.looks[spaceId][name] ||= { current: 0, versions: [] };
+    const v = (rec.versions.at(-1)?.v || 0) + 1;
+    const prev = rec.current ? this.lookDef(spaceId, name) : null;
+    const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
+    rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
+    rec.current = v;
+    this._updateLooksTag();
+    this.log('save', { space: spaceId, look: name, version: v, by, note });
+    this.persist(this.looks);
+    if (S.look === name) this._retarget(S, 1);
+    return { ok: true, version: v };
+  }
+  // Save what the space is putting out right now as a look (channel levels)
+  saveCurrentAsLook(spaceId, name, opts = {}) {
+    const S = this.space(spaceId);
+    const channels = {};
+    for (const u of S.universes) S.cur[u].forEach((v, i) => { if (v > 0.5) channels[`${u}/${i + 1}`] = round1(v / 2.55); });
+    return this.saveLook(spaceId, name, { label: opts.label || name, channels, groups: {} }, opts);
+  }
+  // Capture from another console (e.g. Eos) via sACN frames {universe: Uint8Array(512)}
+  captureLook(spaceId, name, frames, opts = {}) {
+    const S = this.space(spaceId);
+    const channels = {};
+    let n = 0;
+    for (const u of S.universes) {
+      const f = frames[u];
+      if (!f) continue;
+      n++;
+      f.forEach((v, i) => { if (v > 0) channels[`${u}/${i + 1}`] = round1(v / 2.55); });
+    }
+    if (!n) throw new Error(`No sACN seen yet on universe ${S.universes.join(', ')}`);
+    return this.saveLook(spaceId, name, { label: opts.label || name, channels, groups: {} }, { ...opts, note: opts.note || 'Captured from sACN' });
+  }
+  rollback(spaceId, name, version, { by = 'api' } = {}) {
+    const rec = this.looks[spaceId]?.[name];
+    if (!rec) throw new Error(`Unknown look ${name}`);
+    const old = rec.versions.find(v => v.v === Number(version));
+    if (!old) throw new Error(`No version ${version} of ${name}`);
+    return this.saveLook(spaceId, name, structuredClone(old.def), { by, note: `Rollback to v${old.v}` });
+  }
+  history(spaceId, name) {
+    const rec = this.looks[spaceId]?.[name];
+    return rec ? { current: rec.current, versions: rec.versions.map(({ v, at, by, note }) => ({ v, at, by, note })) } : null;
+  }
+
+  // ---------- time ----------
+  tick() {
+    const now = this.now();
+    const dt = Math.max(0, (now - this._lastTick) / 1000);
+    this._lastTick = now;
+    let changed = false;
+    const warnMs = (this.ctl.shutoffWarnMin ?? 5) * 60000;
+    for (const S of this.spaces.values()) {
+      this._advanceChase(S, now);
+      if (this.passive) { if (this._step(S, now)) changed = true; continue; }
+      // sensor smoothing (exponential, ~smoothingSec time constant)
+      if (S.sensor && S.sensor.lux != null) {
+        const tc = S.cfg.sensor.smoothingSec || 60;
+        S.sensor.smooth += (S.sensor.lux - S.sensor.smooth) * (1 - Math.exp(-dt / tc));
+        if (S.sensor.auto && !S.panic && this._updateSensorLevel(S)) {
+          if (S.sensor.applied == null || Math.abs(S.sensor.level - S.sensor.applied) >= 0.5) {
+            S.sensor.applied = S.sensor.level;
+            this._retarget(S, S.cfg.sensor.fadeSec ?? 3);
+          }
+        }
+      }
+      // timed shutoff
+      const min = S.cfg.idleShutoffMin || 0;
+      if (min > 0 && S.look && S.look !== 'off' && !S.onAir && !S.panic && !S.chase) {
+        const idle = now - S.lastActivity;
+        if (!S.shutoffWarned && idle >= min * 60000 - warnMs) {
+          S.shutoffWarned = true;
+          this.log('shutoff-warning', { space: S.id, inMin: Math.max(0, Math.round((min * 60000 - idle) / 60000)) });
+          this.onChange('space', S.id);
+        }
+        if (idle >= min * 60000) {
+          this.fire(S.id, 'off', { source: 'shutoff', by: 'timer' });
+          this.log('shutoff', { space: S.id, afterMin: min });
+        }
+      }
+      if (this._step(S, now)) changed = true;
+    }
+    return changed;
+  }
+
+  // ---------- redundancy: whole-state snapshot for the peer ----------
+  // Levels are sent sparse (non-zero channels only) with the fade's remaining time, so a follower
+  // that imports it tracks the leader's output exactly, mid-fade included.
+  exportState({ withLooks = false } = {}) {
+    const now = this.now();
+    const sparse = arrs => { const o = {}; for (const [u, a] of Object.entries(arrs)) { const m = {}; a.forEach((v, i) => { if (v > 0.001) m[i] = Math.round(v * 100) / 100; }); o[u] = m; } return o; };
+    const spaces = {};
+    for (const S of this.spaces.values()) {
+      const remain = S.fading ? Math.max(0, S.fadeStart + S.fadeMs - now) : 0;
+      spaces[S.id] = {
+        look: S.look, onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo, trims: { ...S.trims }, cct: S.cct,
+        sensor: S.sensor ? { ...S.sensor } : null, idleMs: now - S.lastActivity, shutoffWarned: S.shutoffWarned,
+        fadeRemainingMs: remain, cur: sparse(S.cur), target: sparse(S.target),
+        chase: S.chase ? { name: S.chase.name, step: S.chase.step, stepElapsedMs: now - S.chase.stepAt, runElapsedMs: now - S.chase.startedAt,
+          remainingMs: S.chase.endsAt == null ? null : Math.max(0, S.chase.endsAt - now), loop: S.chase.loop, prevLook: S.chase.prevLook, source: S.chase.source, by: S.chase.by } : null,
+      };
+    }
+    return { looksTag: this.looksTag, spaces, ...(withLooks ? { looks: this.looks } : {}) };
+  }
+  importState(snap, { resumeFades = true } = {}) {
+    const now = this.now();
+    if (snap.looks) { this.looks = structuredClone(snap.looks); this._updateLooksTag(); }
+    for (const [id, x] of Object.entries(snap.spaces || {})) {
+      const S = this.spaces.get(id);
+      if (!S) continue;
+      S.look = x.look; S.onAir = !!x.onAir; S.panic = !!x.panic; S.linkedTo = x.linkedTo || null;
+      for (const g of Object.keys(S.trims)) if (x.trims && g in x.trims) S.trims[g] = x.trims[g];
+      if (S.cfg.cct && x.cct != null) S.cct = x.cct;
+      if (S.sensor && x.sensor) Object.assign(S.sensor, x.sensor);
+      S.lastActivity = now - (x.idleMs || 0); S.shutoffWarned = !!x.shutoffWarned;
+      S.chase = x.chase && this.chaseDef(id, x.chase.name) ? {
+        name: x.chase.name, step: x.chase.step | 0, stepAt: now - (x.chase.stepElapsedMs || 0), startedAt: now - (x.chase.runElapsedMs || 0),
+        endsAt: x.chase.remainingMs == null ? null : now + x.chase.remainingMs, loop: !!x.chase.loop, prevLook: x.chase.prevLook ?? null,
+        source: x.chase.source, by: x.chase.by } : null;
+      const fill = (dst, src) => { for (const u of S.universes) { dst[u].fill(0); for (const [i, v] of Object.entries((src || {})[u] || {})) dst[u][+i] = v; } };
+      fill(S.cur, x.cur); fill(S.target, x.target);
+      for (const u of S.universes) S.from[u].set(S.cur[u]);
+      const remain = resumeFades ? x.fadeRemainingMs || 0 : 0;
+      S.fadeStart = now; S.fadeMs = remain; S.fading = remain > 0;
+      if (!S.fading) for (const u of S.universes) S.cur[u].set(S.target[u]);
+    }
+    this.onChange('import');
+  }
+
+  // ---------- output ----------
+  // Universe -> {data: Uint8Array(512), priority}. Spaces sharing a universe merge highest-takes-precedence.
+  outputs() {
+    const out = {};
+    if (this.outputRole === 'syncing') return out;
+    const follower = this.outputRole === 'follower';
+    const panicPri = this.ctl.sacn?.panicPriority ?? 200;
+    for (const S of this.spaces.values()) {
+      const pri = follower ? (S.panic ? panicPri - 10 : (this.ctl.sacn?.backupPriority ?? 140)) : (S.panic ? panicPri : S.cfg.priority ?? 150);
+      for (const u of S.universes) {
+        const o = out[u] ||= { data: new Uint8Array(512), priority: 0 };
+        const c = S.cur[u];
+        for (let i = 0; i < 512; i++) { const v = Math.round(c[i]); if (v > o.data[i]) o.data[i] = v; }
+        o.priority = Math.max(o.priority, pri);
+      }
+    }
+    return out;
+  }
+
+  // Group levels in percent for each space: what a visualizer needs.
+  groupLevels() {
+    const out = {};
+    for (const S of this.spaces.values()) {
+      const groups = {};
+      let sum = 0, n = 0;
+      for (const [g, grp] of Object.entries(S.groups)) {
+        let s = 0;
+        for (const c of grp.ch) s += S.cur[grp.u][c - 1];
+        const pct = grp.ch.length ? round1(s / grp.ch.length / 2.55) : 0;
+        groups[g] = pct;
+        if (g !== (S.cfg.cct?.group) && g !== 'work') { sum += pct; n++; }
+      }
+      out[S.id] = { master: n ? round1(sum / n) : 0, groups, cct: S.cct, work: S.panic };
+    }
+    return out;
+  }
+
+  state() {
+    const now = this.now();
+    return {
+      controller: this.ctl.name, station: this.station, panel: this.panel, role: this.outputRole, time: new Date(now).toISOString(),
+      spaces: [...this.spaces.values()].map(S => {
+        const min = S.cfg.idleShutoffMin || 0;
+        const remain = min > 0 && S.look && S.look !== 'off' && !S.onAir && !S.panic ? Math.max(0, Math.round((min * 60000 - (now - S.lastActivity)) / 1000)) : null;
+        const def = S.look && S.look !== 'auto' ? this.lookDef(S.id, S.look) : null;
+        return {
+          id: S.id, name: S.cfg.name, kind: S.cfg.kind, look: S.look, groups: Object.keys(S.groups),
+          lookLabel: S.chase ? `Hit: ${S.cfg.chases?.[S.chase.name]?.label || S.chase.name}` : S.look === 'auto' ? 'Auto (sensor)' : def?.label || null,
+          onAir: S.onAir, panic: S.panic, linkedTo: S.linkedTo,
+          fading: S.fading, fadeProgress: S.fading && S.fadeMs ? round1(Math.min(1, (now - S.fadeStart) / S.fadeMs)) : 1,
+          trims: S.cfg.trims ? Object.fromEntries(Object.entries(S.cfg.trims).map(([g, label]) => [g, { label, value: S.trims[g] }])) : null,
+          cct: S.cfg.cct ? { kelvin: S.cct, min: S.cfg.cct.min, max: S.cfg.cct.max } : null,
+          sensor: S.sensor ? { auto: S.sensor.auto, lux: S.sensor.lux, smooth: S.sensor.smooth == null ? null : round1(S.sensor.smooth), level: S.sensor.level == null ? null : round1(S.sensor.level), hold: S.sensor.hold, trim: S.sensor.trim, floor: S.sensor.floor, ceiling: S.sensor.ceiling } : null,
+          shutoff: min > 0 ? { afterMin: min, remainingSec: remain, warning: S.shutoffWarned } : null,
+          dayparts: S.cfg.dayparts || null, specials: S.cfg.specials || null, presets: S.cfg.presets || null,
+          hits: S.cfg.hits ? S.cfg.hits.filter(n => S.cfg.chases?.[n]).map(n => ({ name: n, label: S.cfg.chases[n].label || n, loop: !!S.cfg.chases[n].loop, runSec: S.cfg.chases[n].loop ? null : S.cfg.chases[n].runSec ?? 20, steps: S.cfg.chases[n].steps.length })) : null,
+          chase: S.chase ? { name: S.chase.name, label: S.cfg.chases?.[S.chase.name]?.label || S.chase.name, step: S.chase.step + 1, steps: S.cfg.chases?.[S.chase.name]?.steps.length || 0,
+            loop: S.chase.loop, remainingSec: S.chase.endsAt == null ? null : Math.max(0, Math.round((S.chase.endsAt - now) / 1000)), returnTo: S.chase.prevLook } : null,
+          looks: Object.entries(this.looks[S.id]).map(([name, rec]) => ({ name, label: this.lookDef(S.id, name).label || name, version: rec.current, versions: rec.versions.length })),
+        };
+      }),
+    };
+  }
+}

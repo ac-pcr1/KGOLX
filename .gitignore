@@ -1,0 +1,9 @@
+node_modules/
+data/
+rust/target/
+dist/
+config/eos/*.report.md
+*.asc
+*.esf
+*.esf3d
+!test/fixtures/*.asc

@@ -1,0 +1,1000 @@
+{
+  "_about": "Levels are percent (0-100). Channel lists accept numbers and ranges like \"1-47/2\" (start-end/step). Universes: set \"universe\" on a space and every group uses it, or set \"u\" on a group to override. Default layout agreed with AC: Main Studio 1 house dimmers, 2 talent, 3 set, 4 overflow (per the Eos show); Green Screen 5; Interview 6; Rooftop 7; FlashCams 1-4 on 8-11. Channel numbers inside each universe are placeholders until the Eos show file is read, and the show file may renumber universes.",
+  "station": {
+    "id": "kgo",
+    "name": "KGO-TV ABC7 San Francisco"
+  },
+  "controller": {
+    "name": "KGOLX",
+    "httpPort": 8080,
+    "rosstalkPort": 7788,
+    "closureUdpPort": 7789,
+    "sacn": {
+      "sourceName": "KGOLX",
+      "backupPriority": 140,
+      "panicPriority": 200
+    },
+    "defaultFadeSec": 3,
+    "shutoffWarnMin": 5,
+    "redundancy": {
+      "_about": "Two copies (--node=A and --node=B, each with --peer=the other's address). The follower takes over when the leader has not answered for failoverMs. A copy that starts waits startupGraceMs for the other before it leads alone.",
+      "pollMs": 200,
+      "failoverMs": 1500,
+      "startupGraceMs": 3000
+    }
+  },
+  "panel": {
+    "_about": "Tabs on the director panel, in order. Each tab shows one space, or several on/off spaces as a grid. A space left out of every tab still gets a tab of its own at the end. Looks & history and Log are always added.",
+    "tabs": [
+      {
+        "id": "main",
+        "label": "Main Studio",
+        "spaces": [
+          "main"
+        ]
+      },
+      {
+        "id": "greenscreen",
+        "label": "Green Screen",
+        "spaces": [
+          "greenscreen"
+        ]
+      },
+      {
+        "id": "interview",
+        "label": "Interview",
+        "spaces": [
+          "interview"
+        ]
+      },
+      {
+        "id": "rooftop",
+        "label": "Rooftop",
+        "spaces": [
+          "rooftop"
+        ]
+      },
+      {
+        "id": "flashcams",
+        "label": "FlashCams",
+        "title": "Newsroom FlashCams",
+        "spaces": [
+          "flashcam1",
+          "flashcam2",
+          "flashcam3",
+          "flashcam4"
+        ]
+      }
+    ],
+    "notes": {
+      "main": "On air, this panel and Stream Deck buttons are locked; the switcher (RossTalk) and closures still fire looks and hits. Overrides are logged. The work light stops a running hit."
+    }
+  },
+  "simulation": {
+    "_about": "Starting looks for --sim and the browser demo only. A real start resumes the saved state instead.",
+    "looks": {
+      "main": "night",
+      "greenscreen": "standard",
+      "flashcam1": "on"
+    },
+    "lux": {
+      "rooftop": 150
+    }
+  },
+  "spaces": [
+    {
+      "id": "main",
+      "name": "Main Studio",
+      "kind": "show",
+      "priority": 150,
+      "idleShutoffMin": 0,
+      "universes": {
+        "1": "House lighting (direct dimmers)",
+        "2": "Talent lighting",
+        "3": "Set lighting",
+        "4": "Overflow"
+      },
+      "groups": {
+        "house": {
+          "u": 1,
+          "ch": "1-24"
+        },
+        "key": {
+          "u": 2,
+          "ch": "1-15/2"
+        },
+        "fill": {
+          "u": 2,
+          "ch": "17-31/2"
+        },
+        "back": {
+          "u": 2,
+          "ch": "33-47/2"
+        },
+        "cct": {
+          "u": 2,
+          "ch": "2-48/2"
+        },
+        "cycR": {
+          "u": 3,
+          "ch": "1-12"
+        },
+        "cycG": {
+          "u": 3,
+          "ch": "13-24"
+        },
+        "cycB": {
+          "u": 3,
+          "ch": "25-36"
+        },
+        "practicals": {
+          "u": 3,
+          "ch": "37-44"
+        },
+        "overflow": {
+          "u": 4,
+          "ch": "1-8"
+        }
+      },
+      "cct": {
+        "group": "cct",
+        "min": 2700,
+        "max": 6500,
+        "default": 5600
+      },
+      "dayparts": [
+        "am",
+        "midday",
+        "pm",
+        "night"
+      ],
+      "specials": [
+        "interview",
+        "atg",
+        "valkyries",
+        "election"
+      ],
+      "hits": [
+        "bigwin",
+        "superbowl",
+        "series",
+        "flash"
+      ],
+      "looks": {
+        "am": {
+          "label": "Morning",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 60,
+            "back": 70,
+            "cycR": 70,
+            "cycG": 80,
+            "cycB": 100,
+            "practicals": 60
+          }
+        },
+        "midday": {
+          "label": "Midday",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 60,
+            "back": 70,
+            "cycR": 60,
+            "cycG": 75,
+            "cycB": 100,
+            "practicals": 50
+          }
+        },
+        "pm": {
+          "label": "Afternoon",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 55,
+            "back": 75,
+            "cycR": 90,
+            "cycG": 60,
+            "cycB": 70,
+            "practicals": 70
+          }
+        },
+        "night": {
+          "label": "Night",
+          "fade": 3,
+          "groups": {
+            "key": 80,
+            "fill": 45,
+            "back": 80,
+            "cycR": 20,
+            "cycG": 30,
+            "cycB": 90,
+            "practicals": 90
+          }
+        },
+        "interview": {
+          "label": "Interview",
+          "fade": 3,
+          "groups": {
+            "key": 70,
+            "fill": 40,
+            "back": 75,
+            "cycR": 30,
+            "cycG": 25,
+            "cycB": 50,
+            "practicals": 40
+          }
+        },
+        "atg": {
+          "label": "After the Game",
+          "fade": 2,
+          "groups": {
+            "key": 85,
+            "fill": 55,
+            "back": 85,
+            "cycR": 100,
+            "cycG": 70,
+            "cycB": 0,
+            "practicals": 80
+          }
+        },
+        "valkyries": {
+          "label": "Valkyries",
+          "fade": 2,
+          "groups": {
+            "key": 85,
+            "fill": 55,
+            "back": 85,
+            "cycR": 55,
+            "cycG": 0,
+            "cycB": 100,
+            "practicals": 70
+          }
+        },
+        "election": {
+          "label": "Election Night",
+          "fade": 3,
+          "groups": {
+            "key": 90,
+            "fill": 60,
+            "back": 80,
+            "cycR": 80,
+            "cycG": 10,
+            "cycB": 100,
+            "practicals": 85
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 5,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "house": 100,
+            "fill": 50
+          }
+        }
+      },
+      "chases": {
+        "_about": "PLACEHOLDER chases for big sports hits until the Eos show file is read. A step names only the groups it changes; every other group keeps the look that was up before. fade and hold are seconds. A chase runs for runSec and then fades back (returnFadeSec) to the look underneath, unless loop is true, when it runs until stopped.",
+        "bigwin": {
+          "label": "Big win",
+          "runSec": 20,
+          "loop": false,
+          "returnFadeSec": 2,
+          "steps": [
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 0,
+                "cycB": 0,
+                "overflow": 100
+              },
+              "fade": 0.4,
+              "hold": 0.6
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 0,
+                "cycB": 100,
+                "overflow": 40
+              },
+              "fade": 0.4,
+              "hold": 0.6
+            },
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 100,
+                "cycB": 100,
+                "overflow": 100
+              },
+              "fade": 0.2,
+              "hold": 0.4
+            }
+          ]
+        },
+        "superbowl": {
+          "label": "Super Bowl",
+          "runSec": 30,
+          "loop": false,
+          "returnFadeSec": 3,
+          "steps": [
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 70,
+                "cycB": 0,
+                "practicals": 100,
+                "overflow": 100
+              },
+              "fade": 0,
+              "hold": 0.25
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 0,
+                "cycB": 0,
+                "practicals": 30,
+                "overflow": 0
+              },
+              "fade": 0,
+              "hold": 0.25
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 20,
+                "cycB": 100,
+                "practicals": 100,
+                "overflow": 100
+              },
+              "fade": 0,
+              "hold": 0.25
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 0,
+                "cycB": 0,
+                "practicals": 30,
+                "overflow": 0
+              },
+              "fade": 0,
+              "hold": 0.25
+            },
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 100,
+                "cycB": 100,
+                "practicals": 100,
+                "overflow": 100
+              },
+              "fade": 1,
+              "hold": 1.5
+            }
+          ]
+        },
+        "series": {
+          "label": "Series win (loop)",
+          "loop": true,
+          "returnFadeSec": 2,
+          "steps": [
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 40,
+                "cycB": 0
+              },
+              "fade": 1.5,
+              "hold": 1
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 30,
+                "cycB": 100
+              },
+              "fade": 1.5,
+              "hold": 1
+            }
+          ]
+        },
+        "flash": {
+          "label": "Flash",
+          "runSec": 6,
+          "loop": false,
+          "returnFadeSec": 1,
+          "steps": [
+            {
+              "groups": {
+                "overflow": 100,
+                "practicals": 100
+              },
+              "fade": 0,
+              "hold": 0.3
+            },
+            {
+              "groups": {
+                "overflow": 0,
+                "practicals": 40
+              },
+              "fade": 0,
+              "hold": 0.3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "greenscreen",
+      "name": "Green Screen VR",
+      "kind": "set",
+      "universe": 5,
+      "priority": 150,
+      "idleShutoffMin": 120,
+      "groups": {
+        "backing": {
+          "ch": "1-12"
+        },
+        "key": {
+          "ch": "13-20"
+        },
+        "fill": {
+          "ch": "21-24"
+        },
+        "spill": {
+          "ch": "25-30"
+        },
+        "cct": {
+          "ch": "31-38"
+        },
+        "work": {
+          "ch": "40-43"
+        }
+      },
+      "cct": {
+        "group": "cct",
+        "min": 3200,
+        "max": 5600,
+        "default": 5600
+      },
+      "trims": {
+        "backing": "Backing evenness",
+        "key": "Talent key",
+        "spill": "Spill / backlight"
+      },
+      "looks": {
+        "standard": {
+          "label": "Standard",
+          "fade": 3,
+          "groups": {
+            "backing": 70,
+            "key": 80,
+            "fill": 50,
+            "spill": 60
+          }
+        },
+        "standup": {
+          "label": "Stand-up",
+          "fade": 3,
+          "groups": {
+            "backing": 70,
+            "key": 85,
+            "fill": 55,
+            "spill": 70
+          }
+        },
+        "seated": {
+          "label": "Seated",
+          "fade": 3,
+          "groups": {
+            "backing": 65,
+            "key": 75,
+            "fill": 60,
+            "spill": 50
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 5,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "work": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 5 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "interview",
+      "name": "Interview Space",
+      "kind": "set",
+      "universe": 6,
+      "priority": 150,
+      "idleShutoffMin": 90,
+      "groups": {
+        "key": {
+          "ch": "1-4"
+        },
+        "fill": {
+          "ch": "5-8"
+        },
+        "back": {
+          "ch": "9-12"
+        },
+        "bg": {
+          "ch": "13-20"
+        },
+        "work": {
+          "ch": "24-25"
+        }
+      },
+      "looks": {
+        "standard": {
+          "label": "Standard",
+          "fade": 3,
+          "groups": {
+            "key": 75,
+            "fill": 50,
+            "back": 65,
+            "bg": 50
+          }
+        },
+        "warm": {
+          "label": "Warm",
+          "fade": 3,
+          "groups": {
+            "key": 70,
+            "fill": 55,
+            "back": 55,
+            "bg": 70
+          }
+        },
+        "dramatic": {
+          "label": "Dramatic",
+          "fade": 3,
+          "groups": {
+            "key": 80,
+            "fill": 20,
+            "back": 85,
+            "bg": 25
+          }
+        },
+        "twoshot": {
+          "label": "Two-shot",
+          "fade": 3,
+          "groups": {
+            "key": 80,
+            "fill": 55,
+            "back": 70,
+            "bg": 55
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 5,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "work": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 6 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "rooftop",
+      "name": "Rooftop",
+      "kind": "set",
+      "universe": 7,
+      "priority": 150,
+      "idleShutoffMin": 60,
+      "groups": {
+        "key": {
+          "ch": "1-6"
+        },
+        "fill": {
+          "ch": "7-12"
+        },
+        "back": {
+          "ch": "13-16"
+        },
+        "work": {
+          "ch": "20-21"
+        }
+      },
+      "presets": [
+        "p1",
+        "p2",
+        "p3",
+        "p4",
+        "p5"
+      ],
+      "sensor": {
+        "_about": "Ambient light (lux) to rooftop level (percent of P1). Night is low lux, so the lights come down to match.",
+        "curve": [
+          [
+            0,
+            25
+          ],
+          [
+            20,
+            30
+          ],
+          [
+            200,
+            45
+          ],
+          [
+            2000,
+            65
+          ],
+          [
+            10000,
+            85
+          ],
+          [
+            30000,
+            100
+          ]
+        ],
+        "smoothingSec": 60,
+        "floor": 20,
+        "ceiling": 100,
+        "fadeSec": 3
+      },
+      "looks": {
+        "p1": {
+          "label": "P1 100%",
+          "fade": 3,
+          "level": 100,
+          "groups": {
+            "key": 100,
+            "fill": 80,
+            "back": 90
+          }
+        },
+        "p2": {
+          "label": "P2 80%",
+          "fade": 3,
+          "level": 80,
+          "groups": {
+            "key": 80,
+            "fill": 64,
+            "back": 72
+          }
+        },
+        "p3": {
+          "label": "P3 60%",
+          "fade": 3,
+          "level": 60,
+          "groups": {
+            "key": 60,
+            "fill": 48,
+            "back": 54
+          }
+        },
+        "p4": {
+          "label": "P4 40%",
+          "fade": 3,
+          "level": 40,
+          "groups": {
+            "key": 40,
+            "fill": 32,
+            "back": 36
+          }
+        },
+        "p5": {
+          "label": "P5 25%",
+          "fade": 3,
+          "level": 25,
+          "groups": {
+            "key": 25,
+            "fill": 20,
+            "back": 22
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 5,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "work": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 7 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "flashcam1",
+      "name": "FlashCam 1",
+      "kind": "onoff",
+      "universe": 8,
+      "priority": 150,
+      "idleShutoffMin": 240,
+      "groups": {
+        "all": {
+          "ch": "1-4"
+        }
+      },
+      "looks": {
+        "on": {
+          "label": "On",
+          "fade": 1,
+          "groups": {
+            "all": 80
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 1,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "all": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 8 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "flashcam2",
+      "name": "FlashCam 2",
+      "kind": "onoff",
+      "universe": 9,
+      "priority": 150,
+      "idleShutoffMin": 240,
+      "groups": {
+        "all": {
+          "ch": "1-4"
+        }
+      },
+      "looks": {
+        "on": {
+          "label": "On",
+          "fade": 1,
+          "groups": {
+            "all": 80
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 1,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "all": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 9 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "flashcam3",
+      "name": "FlashCam 3",
+      "kind": "onoff",
+      "universe": 10,
+      "priority": 150,
+      "idleShutoffMin": 240,
+      "groups": {
+        "all": {
+          "ch": "1-4"
+        }
+      },
+      "looks": {
+        "on": {
+          "label": "On",
+          "fade": 1,
+          "groups": {
+            "all": 80
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 1,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "all": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 10 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    },
+    {
+      "id": "flashcam4",
+      "name": "FlashCam 4",
+      "kind": "onoff",
+      "universe": 11,
+      "priority": 150,
+      "idleShutoffMin": 240,
+      "groups": {
+        "all": {
+          "ch": "1-4"
+        }
+      },
+      "looks": {
+        "on": {
+          "label": "On",
+          "fade": 1,
+          "groups": {
+            "all": 80
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 1,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "all": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 11 is the default AC agreed on Dec 3 (one universe per space). Channel numbers are placeholders until the Eos show file is read."
+    }
+  ],
+  "triggers": {
+    "_about": "What each input does. RossTalk strings are matched exactly (case sensitive, like RossTalk). Actions: {space, look} | {space, chase} | {space, stopChase: true} | {space, onair: true|false} | {panic: space|\"all\"} | {release: space|\"all\"}.",
+    "rosstalk": {
+      "macro on STUDIO_A-AM": {
+        "space": "main",
+        "look": "am"
+      },
+      "macro on STUDIO_A-MIDDAY": {
+        "space": "main",
+        "look": "midday"
+      },
+      "macro on STUDIO_A-PM": {
+        "space": "main",
+        "look": "pm"
+      },
+      "macro on STUDIO_A-NIGHT": {
+        "space": "main",
+        "look": "night"
+      },
+      "macro on STUDIO_A-INTERVIEW": {
+        "space": "main",
+        "look": "interview"
+      },
+      "macro on STUDIO_A-ATG": {
+        "space": "main",
+        "look": "atg"
+      },
+      "macro on STUDIO_A-VALK": {
+        "space": "main",
+        "look": "valkyries"
+      },
+      "macro on STUDIO_A-ELECTION": {
+        "space": "main",
+        "look": "election"
+      },
+      "macro on STUDIO_A-ONAIR": {
+        "space": "main",
+        "onair": true
+      },
+      "macro on STUDIO_A-CLEAR": {
+        "space": "main",
+        "onair": false
+      },
+      "macro on STUDIO_A-HIT1": {
+        "space": "main",
+        "chase": "bigwin"
+      },
+      "macro on STUDIO_A-HIT2": {
+        "space": "main",
+        "chase": "superbowl"
+      },
+      "macro on STUDIO_A-HIT3": {
+        "space": "main",
+        "chase": "series"
+      },
+      "macro on STUDIO_A-HIT4": {
+        "space": "main",
+        "chase": "flash"
+      },
+      "macro on STUDIO_A-HITSTOP": {
+        "space": "main",
+        "stopChase": true
+      }
+    },
+    "gpi": {
+      "1": {
+        "space": "main",
+        "look": "am"
+      },
+      "2": {
+        "space": "main",
+        "look": "night"
+      },
+      "3": {
+        "space": "greenscreen",
+        "look": "standard"
+      },
+      "4": {
+        "space": "rooftop",
+        "look": "p3"
+      }
+    },
+    "cc": {
+      "1/1/1": {
+        "space": "flashcam1",
+        "look": "on"
+      },
+      "1/1/2": {
+        "space": "flashcam1",
+        "look": "off"
+      }
+    },
+    "closures": {
+      "1": {
+        "space": "main",
+        "onair": true,
+        "onOpen": {
+          "space": "main",
+          "onair": false
+        }
+      },
+      "2": {
+        "space": "flashcam1",
+        "look": "on",
+        "onOpen": {
+          "space": "flashcam1",
+          "look": "off"
+        }
+      },
+      "3": {
+        "space": "flashcam2",
+        "look": "on",
+        "onOpen": {
+          "space": "flashcam2",
+          "look": "off"
+        }
+      },
+      "8": {
+        "panic": "all"
+      },
+      "5": {
+        "space": "main",
+        "chase": "bigwin",
+        "_note": "placeholder input"
+      },
+      "6": {
+        "space": "main",
+        "stopChase": true,
+        "_note": "placeholder input"
+      }
+    }
+  }
+}

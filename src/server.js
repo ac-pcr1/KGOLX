@@ -1,0 +1,337 @@
+#!/usr/bin/env node
+// Studio lighting controller: HTTP API + director panel, RossTalk, closures, sACN out, WebSocket live feed,
+// and a peer copy that takes over if this one stops.
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Engine } from './engine.js';
+import { SacnSender, SacnReceiver } from './sacn.js';
+import { WsHub } from './ws.js';
+import { startRossTalk, startClosureUdp } from './inputs.js';
+import { execCommand, encodeB64 } from './commands.js';
+import { PeerNode } from './peer.js';
+import { simulationStart, defaultHitSpace } from './station.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const VERSION = '0.3.0';
+
+// ---------- options ----------
+const args = Object.fromEntries(process.argv.slice(2).map(a => {
+  const m = a.match(/^--([^=]+)(?:=(.*))?$/);
+  return m ? [m[1], m[2] ?? true] : [a, true];
+}));
+// A station file holds everything station-specific: --station=kgo reads config/stations/kgo.json.
+// --config=path reads any file instead.
+const stationArg = typeof args.station === 'string' ? args.station : process.env.LX_STATION || 'kgo';
+if (!/^[a-z0-9_-]+$/i.test(stationArg)) { console.error(`Bad --station name: ${stationArg}`); process.exit(2); }
+const configPath = path.resolve(typeof args.config === 'string' ? args.config : path.join(ROOT, 'config/stations', `${stationArg.toLowerCase()}.json`));
+let config;
+try { config = JSON.parse(fs.readFileSync(configPath, 'utf8')); }
+catch (e) {
+  const have = (() => { try { return fs.readdirSync(path.join(ROOT, 'config/stations')).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5)).join(', '); } catch { return 'none'; } })();
+  console.error(`Cannot read station file ${configPath}: ${e.message}\nStations here: ${have}`); process.exit(2);
+}
+const ctl = config.controller || {};
+const stationId = config.station?.id || stationArg.toLowerCase();
+// Each station keeps its own saved looks, log and state, so two stations can share a machine for testing.
+const dataDir = path.resolve(typeof args.data === 'string' ? args.data : path.join(ROOT, 'data', stationId));
+fs.mkdirSync(dataDir, { recursive: true });
+const looksFile = path.join(dataDir, 'looks.json');
+const logFile = path.join(dataDir, 'events.log');
+const stateFile = path.join(dataDir, 'state.json');
+const httpPort = +(args.port || ctl.httpPort || 8080);
+const nodeName = String(args.node || 'A').toUpperCase().slice(0, 1);
+const peerUrl = typeof args.peer === 'string' ? args.peer.replace(/\/$/, '') : null;
+if (args.backup) { console.error('--backup is gone: run two copies with --node=A --peer=http://B:8080 and --node=B --peer=http://A:8080'); process.exit(2); }
+const token = args.token || process.env.LX_TOKEN || null;
+const sim = !!args.sim;
+const bindHost = args.host || '0.0.0.0';
+
+// ---------- engine ----------
+let looksState = {};
+try { looksState = JSON.parse(fs.readFileSync(looksFile, 'utf8')); } catch {}
+const recent = [];
+let hub;
+let stateDirty = true, lastLevels = 0, lastState = 0, lastSacnForce = 0;
+let persisted = null;
+try { persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch {}
+let engine;
+try { engine = new Engine(config, {
+  outputRole: peerUrl ? 'syncing' : 'leader',
+  looksState,
+  onLog(entry) {
+    recent.push(entry); if (recent.length > 500) recent.shift();
+    fs.appendFile(logFile, JSON.stringify(entry) + '\n', () => {});
+    hub?.broadcast({ type: 'event', event: entry }, c => c.opts.events);
+    stateDirty = true;
+  },
+  onChange() { stateDirty = true; },
+  persist(looks) {
+    const tmp = looksFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(looks, null, 1));
+    fs.renameSync(tmp, looksFile);
+  },
+}); } catch (e) { console.error(`${configPath}: ${e.message}`); process.exit(2); }
+for (const w of engine.warnings) console.warn(`Station file warning: ${w}`);
+const health = engine.health;
+health.started = Date.now();
+
+// ---------- sACN ----------
+const allUniverses = [...new Set([...engine.spaces.values()].flatMap(S => S.universes))].map(Number).sort((a, b) => a - b);
+let sender = null, receiver = null;
+if (!args['no-sacn']) {
+  sender = new SacnSender({
+    sourceName: `${(ctl.sacn?.sourceName || 'LX').replace(/-Primary$/, '')}-${nodeName}`,
+    unicast: typeof args.unicast === 'string' ? args.unicast : null,
+    iface: typeof args.iface === 'string' ? args.iface : undefined,
+  });
+  receiver = new SacnReceiver({ universes: allUniverses, ignoreCid: sender.cid, onError: e => { health.sacnIn = { error: e.message }; } });
+}
+
+// ---------- inputs ----------
+const triggers = config.triggers || {};
+// ---------- redundancy ----------
+const red = ctl.redundancy || {};
+const authHeaders = token ? { authorization: `Bearer ${token}` } : {};
+async function peerPost(p, body, timeoutMs) {
+  const r = await fetch(`${peerUrl}${p}`, { method: 'POST', headers: { 'content-type': 'application/json', ...authHeaders }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) });
+  if (!r.ok && r.status !== 409) throw new Error(`peer answered ${r.status}`);
+  return r.json();
+}
+const execLocal = cmd => execCommand(engine, triggers, cmd, { onSensor: c => { if (health.sim) health.sim.lux = +c.lux; } });
+const peer = new PeerNode({
+  node: nodeName, engine, exec: execLocal, persisted, settings: red, station: stationId,
+  transport: peerUrl ? {
+    sync: body => peerPost('/api/peer/sync', body, Math.max(300, (red.failoverMs || 1500) / 2)),
+    apply: body => peerPost('/api/peer/apply', body, 1500),
+    promote: body => peerPost('/api/peer/promote', body, 3000),
+  } : null,
+  onRole() { stateDirty = true; },
+});
+if (peerUrl) {
+  setInterval(() => { peer.poll(); }, red.pollMs || 200);
+  setInterval(() => peer.evaluate(), 100);
+}
+const submit = cmd => peer.submit(cmd);
+// save the live state so a copy that restarts alone comes back with its last look
+let lastPersist = '';
+setInterval(() => {
+  if (peer.role !== 'leader') return;
+  const snap = engine.exportState();
+  for (const sp of Object.values(snap.spaces)) { delete sp.idleMs; sp.fadeRemainingMs = 0; sp.cur = sp.target; }
+  const body = JSON.stringify({ node: nodeName, term: peer.term, savedAt: new Date().toISOString(), state: snap });
+  const key = body.replace(/"savedAt":"[^"]*",/, '');
+  if (key === lastPersist) return;
+  lastPersist = key;
+  fs.writeFile(stateFile + '.tmp', body, e => { if (!e) fs.rename(stateFile + '.tmp', stateFile, () => {}); });
+}, 1000);
+
+const onInputError = (source, e) => engine.log('error', { source, message: e.message });
+if (!args['no-rosstalk']) startRossTalk(submit, onInputError, +(args.rosstalk || ctl.rosstalkPort || 7788), health);
+if (!args['no-closures']) startClosureUdp(submit, onInputError, +(args.closures || ctl.closureUdpPort || 7789), health);
+
+if (sim && !peerUrl) {
+  engine.log('system', { message: 'Simulation mode: starting looks from the station file, simulated light sensor' });
+  simulationStart(engine, config);
+  health.sim = { sensor: 'manual', lux: [...engine.spaces.values()].find(S => S.sensor)?.sensor.lux ?? null };
+}
+
+// ---------- WebSocket feed ----------
+hub = new WsHub({
+  path: '/ws',
+  onOpen(c) {
+    hub.send(c, hello());
+    hub.send(c, { type: 'state', state: engine.state() });
+    hub.send(c, levelsMsg(true, false));
+  },
+  onMessage(c, msg) {
+    if (msg.type === 'subscribe') {
+      if ('universes' in msg) c.opts.universes = !!msg.universes;
+      if ('events' in msg) c.opts.events = !!msg.events;
+      hub.send(c, levelsMsg(true, c.opts.universes));
+    } else if (msg.type === 'ping') hub.send(c, { type: 'pong', t: Date.now() });
+    else if (msg.type === 'hello') { c.name = String(msg.client || '').slice(0, 40); engine.log('ws-client', { client: c.name, addr: c.addr }); }
+  },
+});
+function hello() {
+  return {
+    type: 'hello', protocol: 1, controller: ctl.name, station: engine.station, version: VERSION, role: peer.role, node: nodeName,
+    spaces: config.spaces.map(s => ({ id: s.id, name: s.name, kind: s.kind, groups: Object.fromEntries(Object.entries(engine.spaces.get(s.id).groups).map(([g, d]) => [g, { u: d.u, ch: d.ch }])), cct: s.cct || null })),
+    universes: allUniverses,
+  };
+}
+let levelSeq = 0;
+function levelsMsg(full, withUniverses) {
+  const lv = engine.groupLevels();
+  for (const S of engine.spaces.values()) Object.assign(lv[S.id], { look: S.look, onAir: S.onAir, fading: S.fading, chase: S.chase ? S.chase.name : null });
+  const msg = { type: 'levels', seq: ++levelSeq, t: Date.now(), station: stationId, spaces: lv };
+  if (withUniverses) {
+    const out = engine.outputs();
+    msg.universes = Object.fromEntries(Object.entries(out).map(([u, o]) => [u, { priority: o.priority, data: Buffer.from(o.data).toString('base64') }]));
+  }
+  return msg;
+}
+
+// ---------- main loop ----------
+setInterval(() => {
+  const changed = engine.tick();
+  const now = Date.now();
+  if (sender) {
+    const out = engine.outputs();
+    sender.send(out, { force: now - lastSacnForce > 1000 });
+    if (now - lastSacnForce > 1000) lastSacnForce = now;
+  }
+  if (hub.clients.size && (changed && now - lastLevels >= 50 || now - lastLevels >= 1000)) {
+    lastLevels = now;
+    const plain = levelsMsg(false, false), withU = [...hub.clients].some(c => c.opts.universes) ? levelsMsg(false, true) : null;
+    for (const c of hub.clients) hub.send(c, c.opts.universes ? withU : plain);
+  }
+  if (hub.clients.size && (stateDirty && now - lastState >= 250 || now - lastState >= 1000)) {
+    lastState = now; stateDirty = false;
+    hub.broadcast({ type: 'state', state: engine.state() });
+  }
+}, 25);
+
+// ---------- HTTP ----------
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png' };
+function send(res, code, body, type = 'application/json') {
+  res.writeHead(code, { 'content-type': type, 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
+  res.end(type === 'application/json' ? JSON.stringify(body) : body);
+}
+async function readBody(req) {
+  let s = '';
+  for await (const ch of req) { s += ch; if (s.length > 1e6) throw new Error('Body too large'); }
+  return s ? JSON.parse(s) : {};
+}
+function fullHealth() {
+  return {
+    ...health,
+    station: engine.station,
+    peer: peer.status(),
+    uptimeSec: Math.round((Date.now() - health.started) / 1000),
+    sacnOut: sender ? { ...sender.stats, universes: allUniverses, source: sender.sourceName } : { disabled: true },
+    sacnIn: receiver ? { sources: receiver.seen() } : { disabled: true },
+    wsClients: [...hub.clients].map(c => ({ name: c.name || null, addr: c.addr, since: c.since })),
+  };
+}
+
+const routes = [];
+const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
+
+route('GET', '/api/state', () => ({ ...engine.state(), node: nodeName, peer: peer.status() }));
+route('GET', '/api/levels', (q) => levelsMsg(true, q.get('universes') === '1'));
+route('GET', '/api/health', () => fullHealth());
+route('GET', '/api/log', (q) => recent.slice(-Math.min(500, +(q.get('n') || 200))));
+route('GET', '/api/config', () => hello());
+route('GET', '/api/looks/:space/:look/history', (q, p) => engine.history(p.space, p.look) || { error: 'not found' });
+
+// Every change goes through submit(): run here if this copy leads, otherwise passed to the leader.
+const panelSrc = b => (b.source === 'companion' ? 'companion' : 'panel');
+const by = (b, d = 'panel') => String(b.by || d).slice(0, 60);
+route('POST', '/api/spaces/:id/fire', (q, p, b) => submit({ op: 'fire', space: p.id, look: b.look, fade: b.fade, override: !!b.override, source: panelSrc(b), by: by(b) }));
+route('POST', '/api/spaces/:id/onair', (q, p, b) => submit({ op: 'onair', space: p.id, on: !!b.on, source: 'panel', by: by(b) }));
+route('POST', '/api/spaces/:id/panic', (q, p, b) => submit({ op: 'panic', space: p.id, source: 'panel', by: by(b) }));
+route('POST', '/api/spaces/:id/release', (q, p, b) => submit({ op: 'release', space: p.id, source: 'panel', by: by(b) }));
+route('POST', '/api/panic', (q, p, b) => submit({ op: 'panic', space: 'all', source: 'panel', by: by(b) }));
+route('POST', '/api/release', (q, p, b) => submit({ op: 'release', space: 'all', source: 'panel', by: by(b) }));
+route('POST', '/api/spaces/:id/trim', (q, p, b) => submit({ op: 'trim', space: p.id, group: b.group, value: b.value, by: by(b) }));
+route('POST', '/api/spaces/:id/cct', (q, p, b) => submit({ op: 'cct', space: p.id, kelvin: b.kelvin, by: by(b) }));
+route('POST', '/api/cct', (q, p, b) => submit({ op: 'cctAll', kelvin: b.kelvin, by: by(b) }));
+route('POST', '/api/spaces/:id/sensor', (q, p, b) => submit({ op: 'sensor', space: p.id, lux: b.lux, by: by(b, 'sensor') }));
+route('POST', '/api/spaces/:id/sensor-mode', (q, p, b) => submit({ op: 'sensorMode', space: p.id, mode: { auto: b.auto, hold: b.hold, trim: b.trim, floor: b.floor, ceiling: b.ceiling }, source: 'panel', override: !!b.override, by: by(b) }));
+route('POST', '/api/spaces/:id/keep-on', (q, p, b) => submit({ op: 'keepOn', space: p.id, by: by(b) }));
+route('POST', '/api/spaces/:id/link', (q, p, b) => submit({ op: 'link', space: p.id, to: b.to || null, by: by(b) }));
+route('POST', '/api/spaces/:id/looks/:look/save', (q, p, b) => submit(b.def
+  ? { op: 'saveLook', space: p.id, look: p.look, def: b.def, note: b.note || '', by: by(b) }
+  : { op: 'saveCurrent', space: p.id, look: p.look, label: b.label, note: b.note, by: by(b) }));
+route('POST', '/api/spaces/:id/looks/:look/capture', (q, p, b) => {
+  if (!receiver) throw new Error('sACN input is off');
+  const frames = receiver.snapshot(engine.space(p.id).universes);
+  return submit({ op: 'capture', space: p.id, look: p.look, label: b.label, by: by(b), frames: Object.fromEntries(Object.entries(frames).map(([u, f]) => [u, encodeB64(f)])) });
+});
+route('POST', '/api/spaces/:id/looks/:look/rollback', (q, p, b) => submit({ op: 'rollback', space: p.id, look: p.look, version: b.version, by: by(b) }));
+route('POST', '/api/spaces/:id/chase', (q, p, b) => submit({ op: 'chase', space: p.id, chase: b.chase, loop: b.loop, override: !!b.override, source: panelSrc(b), by: by(b) }));
+route('POST', '/api/spaces/:id/chase/stop', (q, p, b) => submit({ op: 'stopChase', space: p.id, override: !!b.override, source: panelSrc(b), by: by(b) }));
+route('POST', '/api/closure/:n', (q, p, b) => submit({ op: 'closure', n: +p.n, state: b.state === 'open' ? 'open' : 'close', source: 'closure', by: by(b, 'closure-http') }));
+route('POST', '/api/rosstalk', (q, p, b) => submit({ op: 'rosstalk', text: String(b.text || ''), source: 'rosstalk', by: by(b, 'rosstalk-http') }));
+
+// Redundancy (copy to copy)
+route('GET', '/api/peer', () => peer.status());
+route('POST', '/api/peer/sync', (q, p, b) => peer.handleSync(b));
+route('POST', '/api/peer/apply', (q, p, b) => peer.handleApply(b));
+route('POST', '/api/peer/promote', (q, p, b) => peer.handlePromote(b));
+route('POST', '/api/peer/handover', (q, p, b) => peer.handover(by(b)));
+
+// Companion-friendly GETs (Generic HTTP module, "GET" action): one URL per button.
+const hitSpace = defaultHitSpace(config);
+const qby = q => String(q.get('by') || 'companion').slice(0, 60);
+route('GET', '/api/fire', (q) => submit({ op: 'fire', space: q.get('space'), look: q.get('look'), override: q.get('override') === '1', source: 'companion', by: qby(q) }));
+route('GET', '/api/onair', (q) => submit({ op: 'onair', space: q.get('space'), on: q.get('on') === '1', source: 'companion', by: qby(q) }));
+route('GET', '/api/panic', (q) => submit({ op: 'panic', space: q.get('space') || 'all', source: 'companion', by: qby(q) }));
+route('GET', '/api/release', (q) => submit({ op: 'release', space: q.get('space') || 'all', source: 'companion', by: qby(q) }));
+route('GET', '/api/trim', (q) => submit({ op: 'trimStep', space: q.get('space'), group: q.get('group'), step: +(q.get('step') || 0), by: qby(q) }));
+route('GET', '/api/chase', (q) => submit({ op: 'chase', space: q.get('space') || hitSpace, chase: q.get('chase'), override: q.get('override') === '1', ...(q.has('loop') ? { loop: q.get('loop') === '1' } : {}), source: 'companion', by: qby(q) }));
+route('GET', '/api/chase/stop', (q) => submit({ op: 'stopChase', space: q.get('space') || hitSpace, override: q.get('override') === '1', source: 'companion', by: qby(q) }));
+route('GET', '/api/companion/:id', (q, p) => {
+  const s = engine.state().spaces.find(x => x.id === p.id);
+  if (!s) throw new Error('Unknown space');
+  return { __text: `${s.panic ? 'WORK LIGHT' : (s.lookLabel || 'Off')}${s.onAir ? ' · ON AIR' : ''}${s.chase && s.chase.remainingSec != null ? ` · ${s.chase.remainingSec}s` : ''}` };
+});
+// Companion text for the leader/follower state of this copy, e.g. on a status button.
+route('GET', '/api/companion-peer', () => {
+  const st = peer.status();
+  return { __text: st.standalone ? `${nodeName} single` : `${nodeName} ${st.role.toUpperCase()} · peer ${st.peer.ok ? st.peer.role || '?' : 'DOWN'}` };
+});
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x');
+  try {
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization', 'access-control-allow-methods': 'GET, POST' }); return res.end(); }
+    if (url.pathname.startsWith('/api/')) {
+      const writes = req.method === 'POST' || /^\/api\/(fire|onair|panic|release|trim|chase|chase\/stop)$/.test(url.pathname);
+      if (token && writes && req.headers.authorization !== `Bearer ${token}` && url.searchParams.get('token') !== token) return send(res, 401, { ok: false, message: 'Token required' });
+      for (const r of routes) {
+        if (r.method !== req.method) continue;
+        const m = url.pathname.match(r.re);
+        if (!m) continue;
+        const body = req.method === 'POST' ? await readBody(req) : {};
+        const out = await r.fn(url.searchParams, m.groups || {}, body);
+        if (out && out.__text != null) return send(res, 200, out.__text, 'text/plain; charset=utf-8');
+        return send(res, out && out.ok === false && out.refused ? 409 : 200, out);
+      }
+      return send(res, 404, { ok: false, message: 'No such API route' });
+    }
+    // static files
+    let p = url.pathname === '/' ? '/index.html' : url.pathname;
+    if (p === '/monitor') p = '/monitor.html';
+    const file = path.join(ROOT, 'public', path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
+    if (!file.startsWith(path.join(ROOT, 'public'))) return send(res, 403, 'Forbidden', 'text/plain');
+    const isEngine = p === '/engine.js';
+    const real = isEngine ? path.join(ROOT, 'src/engine.js') : file;
+    fs.readFile(real, (err, data) => {
+      if (err) return send(res, 404, 'Not found', 'text/plain');
+      send(res, 200, data, MIME[path.extname(real)] || 'application/octet-stream');
+    });
+  } catch (e) {
+    send(res, 400, { ok: false, message: e.message });
+  }
+});
+hub.attach(server);
+server.listen(httpPort, bindHost, () => {
+  console.log(`${ctl.name || 'Lighting controller'} ${VERSION}, station ${engine.station.name} (${path.relative(ROOT, configPath)}), copy ${nodeName}${peerUrl ? `, peer ${peerUrl}` : ', no peer'}`);
+  console.log(`  Director panel   http://localhost:${httpPort}/`);
+  console.log(`  Output monitor   http://localhost:${httpPort}/monitor`);
+  console.log(`  Live feed        ws://localhost:${httpPort}/ws`);
+  console.log(`  RossTalk TCP ${ctl.rosstalkPort || 7788}, closures UDP ${ctl.closureUdpPort || 7789}, sACN universes ${allUniverses.join(', ')}${sender ? '' : ' (sACN off)'}`);
+  engine.log('system', { message: `Started ${engine.station.id.toUpperCase()} copy ${nodeName} (${peer.role})${peerUrl ? `, peer ${peerUrl}` : ''}${sim ? ', simulation' : ''}` });
+});
+
+function shutdown() {
+  engine.log('system', { message: 'Stopping' });
+  hub.close();
+  if (sender) sender.close(engine.outputs());
+  setTimeout(() => process.exit(0), 300);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);

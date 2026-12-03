@@ -1,0 +1,393 @@
+{
+  "_about": "KFSN (ABC30 Fresno) station profile. Same controller and panel as KGO; only this file differs. To add a space, add it to \"spaces\" (and a tab in \"panel\" if you want it somewhere other than its own tab); see the README, \"Adding a space or a station\". Everything here is a placeholder until KFSN confirms its patch.",
+  "station": {
+    "id": "kfsn",
+    "name": "KFSN ABC30 Fresno"
+  },
+  "controller": {
+    "name": "KFSNLX",
+    "httpPort": 8080,
+    "rosstalkPort": 7788,
+    "closureUdpPort": 7789,
+    "sacn": {
+      "sourceName": "KFSNLX",
+      "backupPriority": 140,
+      "panicPriority": 200
+    },
+    "defaultFadeSec": 3,
+    "shutoffWarnMin": 5,
+    "redundancy": {
+      "pollMs": 200,
+      "failoverMs": 1500,
+      "startupGraceMs": 3000
+    }
+  },
+  "panel": {
+    "tabs": [
+      {
+        "id": "main",
+        "label": "Main Studio",
+        "spaces": [
+          "main"
+        ]
+      },
+      {
+        "id": "flashcam",
+        "label": "FlashCam",
+        "spaces": [
+          "flashcam1"
+        ]
+      }
+    ],
+    "notes": {
+      "main": "On air, this panel and Stream Deck buttons are locked; the switcher (RossTalk) and closures still fire looks and hits."
+    }
+  },
+  "simulation": {
+    "looks": {
+      "main": "am",
+      "flashcam1": "on"
+    }
+  },
+  "spaces": [
+    {
+      "id": "main",
+      "name": "Main Studio",
+      "kind": "show",
+      "priority": 150,
+      "idleShutoffMin": 0,
+      "universes": {
+        "1": "Talent lighting (placeholder)",
+        "2": "Set lighting (placeholder)"
+      },
+      "groups": {
+        "key": {
+          "u": 1,
+          "ch": "1-11/2"
+        },
+        "fill": {
+          "u": 1,
+          "ch": "13-23/2"
+        },
+        "back": {
+          "u": 1,
+          "ch": "25-35/2"
+        },
+        "cct": {
+          "u": 1,
+          "ch": "2-36/2"
+        },
+        "cycR": {
+          "u": 2,
+          "ch": "1-8"
+        },
+        "cycG": {
+          "u": 2,
+          "ch": "9-16"
+        },
+        "cycB": {
+          "u": 2,
+          "ch": "17-24"
+        },
+        "practicals": {
+          "u": 2,
+          "ch": "25-30"
+        }
+      },
+      "cct": {
+        "group": "cct",
+        "min": 2700,
+        "max": 6500,
+        "default": 5600
+      },
+      "dayparts": [
+        "am",
+        "midday",
+        "pm",
+        "night"
+      ],
+      "specials": [
+        "interview",
+        "breaking"
+      ],
+      "hits": [
+        "bigwin",
+        "flash"
+      ],
+      "looks": {
+        "am": {
+          "label": "Morning",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 60,
+            "back": 70,
+            "cycR": 70,
+            "cycG": 80,
+            "cycB": 100,
+            "practicals": 60
+          }
+        },
+        "midday": {
+          "label": "Midday",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 60,
+            "back": 65,
+            "cycR": 60,
+            "cycG": 75,
+            "cycB": 95,
+            "practicals": 50
+          }
+        },
+        "pm": {
+          "label": "Afternoon",
+          "fade": 3,
+          "groups": {
+            "key": 85,
+            "fill": 55,
+            "back": 70,
+            "cycR": 55,
+            "cycG": 55,
+            "cycB": 95,
+            "practicals": 70
+          }
+        },
+        "night": {
+          "label": "Night",
+          "fade": 3,
+          "groups": {
+            "key": 80,
+            "fill": 45,
+            "back": 80,
+            "cycR": 20,
+            "cycG": 30,
+            "cycB": 90,
+            "practicals": 90
+          }
+        },
+        "interview": {
+          "label": "Interview",
+          "fade": 3,
+          "groups": {
+            "key": 70,
+            "fill": 40,
+            "back": 75,
+            "cycR": 30,
+            "cycG": 25,
+            "cycB": 50,
+            "practicals": 40
+          }
+        },
+        "breaking": {
+          "label": "Breaking news",
+          "fade": 2,
+          "groups": {
+            "key": 90,
+            "fill": 55,
+            "back": 80,
+            "cycR": 90,
+            "cycG": 10,
+            "cycB": 10,
+            "practicals": 60
+          }
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "key": 100,
+            "fill": 100,
+            "back": 60
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 3,
+          "groups": {}
+        }
+      },
+      "chases": {
+        "_about": "Placeholder hits, same shape as KGO's. Steps override only the groups they name; the look underneath shows through the rest.",
+        "bigwin": {
+          "label": "Big win",
+          "runSec": 20,
+          "loop": false,
+          "returnFadeSec": 2,
+          "steps": [
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 0,
+                "cycB": 0
+              },
+              "fade": 0.4,
+              "hold": 0.6
+            },
+            {
+              "groups": {
+                "cycR": 0,
+                "cycG": 0,
+                "cycB": 100
+              },
+              "fade": 0.4,
+              "hold": 0.6
+            },
+            {
+              "groups": {
+                "cycR": 100,
+                "cycG": 100,
+                "cycB": 100,
+                "practicals": 100
+              },
+              "fade": 0.2,
+              "hold": 0.4
+            }
+          ]
+        },
+        "flash": {
+          "label": "Flash",
+          "runSec": 6,
+          "loop": false,
+          "returnFadeSec": 1,
+          "steps": [
+            {
+              "groups": {
+                "practicals": 100,
+                "cycR": 100,
+                "cycG": 100,
+                "cycB": 100
+              },
+              "fade": 0,
+              "hold": 0.3
+            },
+            {
+              "groups": {
+                "practicals": 30
+              },
+              "fade": 0,
+              "hold": 0.3
+            }
+          ]
+        }
+      },
+      "_placeholder": "KFSN patch, looks and hits are placeholders until KFSN sends its show file or patch sheet."
+    },
+    {
+      "id": "flashcam1",
+      "name": "FlashCam",
+      "kind": "onoff",
+      "universe": 3,
+      "priority": 150,
+      "idleShutoffMin": 240,
+      "groups": {
+        "all": {
+          "ch": "1-4"
+        }
+      },
+      "looks": {
+        "on": {
+          "label": "On",
+          "fade": 1,
+          "groups": {
+            "all": 80
+          }
+        },
+        "off": {
+          "label": "Off",
+          "fade": 1,
+          "groups": {}
+        },
+        "work": {
+          "label": "Work light",
+          "fade": 0,
+          "groups": {
+            "all": 100
+          }
+        }
+      },
+      "_placeholder": "Universe 3 and channels 1-4 are placeholders."
+    }
+  ],
+  "triggers": {
+    "_about": "RossTalk strings match exactly. Same actions as KGO: {space, look} | {space, chase} | {space, stopChase: true} | {space, onair} | {panic} | {release}. Macro names are placeholders.",
+    "rosstalk": {
+      "macro on KFSN-AM": {
+        "space": "main",
+        "look": "am"
+      },
+      "macro on KFSN-MIDDAY": {
+        "space": "main",
+        "look": "midday"
+      },
+      "macro on KFSN-PM": {
+        "space": "main",
+        "look": "pm"
+      },
+      "macro on KFSN-NIGHT": {
+        "space": "main",
+        "look": "night"
+      },
+      "macro on KFSN-INTERVIEW": {
+        "space": "main",
+        "look": "interview"
+      },
+      "macro on KFSN-BREAKING": {
+        "space": "main",
+        "look": "breaking"
+      },
+      "macro on KFSN-ONAIR": {
+        "space": "main",
+        "onair": true
+      },
+      "macro on KFSN-CLEAR": {
+        "space": "main",
+        "onair": false
+      },
+      "macro on KFSN-HIT1": {
+        "space": "main",
+        "chase": "bigwin"
+      },
+      "macro on KFSN-HIT2": {
+        "space": "main",
+        "chase": "flash"
+      },
+      "macro on KFSN-HITSTOP": {
+        "space": "main",
+        "stopChase": true
+      },
+      "macro on KFSN-FLASHCAM-ON": {
+        "space": "flashcam1",
+        "look": "on"
+      },
+      "macro on KFSN-FLASHCAM-OFF": {
+        "space": "flashcam1",
+        "look": "off"
+      }
+    },
+    "gpi": {},
+    "cc": {},
+    "closures": {
+      "1": {
+        "space": "main",
+        "onair": true,
+        "onOpen": {
+          "space": "main",
+          "onair": false
+        }
+      },
+      "2": {
+        "space": "flashcam1",
+        "look": "on",
+        "onOpen": {
+          "space": "flashcam1",
+          "look": "off"
+        }
+      },
+      "8": {
+        "panic": "all"
+      }
+    }
+  }
+}

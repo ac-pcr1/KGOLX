@@ -1,0 +1,175 @@
+// End to end: start the real server, drive it with RossTalk, UDP closures, HTTP and a fake Eos on sACN,
+// and read the WebSocket feed the way KGO 3D does.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { buildPacket, parsePacket, SACN_PORT } from '../src/sacn.js';
+
+const HTTP = 18080, RT = 17788, CL = 17789;
+const base = `http://127.0.0.1:${HTTP}`;
+let proc, dataDir;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const post = (p, b = {}) => fetch(base + p, { method: 'POST', body: JSON.stringify(b) }).then(r => r.json());
+const get = p => fetch(base + p).then(r => r.json());
+const ROOT = new URL('..', import.meta.url).pathname;
+
+before(async () => {
+  dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-'));
+  proc = spawn(process.execPath, ['src/server.js', `--port=${HTTP}`, `--rosstalk=${RT}`, `--closures=${CL}`, `--data=${dataDir}`, '--unicast=127.0.0.1'], { cwd: ROOT, stdio: 'pipe' });
+  for (let i = 0; i < 50; i++) { try { await get('/api/state'); return; } catch { await sleep(100); } }
+  throw new Error('server did not start');
+});
+after(() => { proc.kill('SIGTERM'); });
+
+test('sACN packets round-trip', () => {
+  const data = new Uint8Array(512); data[0] = 10; data[511] = 255;
+  const p = parsePacket(buildPacket({ cid: Buffer.alloc(16, 7), sourceName: 'ETC Eos', priority: 100, sequence: 9, universe: 3, data }));
+  assert.equal(p.universe, 3); assert.equal(p.priority, 100); assert.equal(p.sourceName, 'ETC Eos');
+  assert.equal(p.data[0], 10); assert.equal(p.data[511], 255); assert.equal(p.sequence, 9);
+});
+
+test('RossTalk over TCP fires a look and the WebSocket feed shows it', async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
+  const msgs = [];
+  ws.onmessage = e => msgs.push(JSON.parse(e.data));
+  await new Promise(r => (ws.onopen = r));
+  ws.send(JSON.stringify({ type: 'hello', client: 'test-visualizer' }));
+  await sleep(100);
+  assert.equal(msgs[0].type, 'hello');
+  assert.ok(msgs[0].spaces.find(s => s.id === 'main').groups.ad_keys.ch.length > 0);
+  const sock = net.connect(RT, '127.0.0.1');
+  await new Promise(r => sock.on('connect', r));
+  sock.write('macro on STUDIO_A-ATG\r\n');
+  await sleep(3500);
+  sock.end();
+  const last = msgs.filter(m => m.type === 'levels').at(-1);
+  assert.equal(last.spaces.main.look, 'atg');
+  assert.ok(Object.values(last.spaces.main.groups).some(v => v > 0), 'the ATG look from the Eos show lights something');
+  assert.ok(msgs.some(m => m.type === 'event' && m.event.type === 'fire' && m.event.look === 'atg'));
+  const health = await get('/api/health');
+  assert.ok(health.wsClients.some(c => c.name === 'test-visualizer'));
+  ws.close();
+});
+
+test('UDP closure and Companion GET', async () => {
+  const s = dgram.createSocket('udp4');
+  await new Promise(r => s.send('CLOSE 3', CL, '127.0.0.1', r));
+  s.close();
+  await sleep(150);
+  let st = await get('/api/state');
+  assert.equal(st.spaces.find(x => x.id === 'flashcam2').look, 'on');
+  const r = await get('/api/fire?space=flashcam2&look=off');
+  assert.equal(r.ok, true);
+  const txt = await fetch(`${base}/api/companion/flashcam2`).then(r => r.text());
+  assert.equal(txt, 'Off');
+});
+
+test('on-air lockout answers 409 to the panel', async () => {
+  await post('/api/spaces/interview/onair', { on: true });
+  const r = await fetch(`${base}/api/spaces/interview/fire`, { method: 'POST', body: JSON.stringify({ look: 'warm' }) });
+  assert.equal(r.status, 409);
+  await post('/api/spaces/interview/onair', { on: false });
+});
+
+test('capture a look from a fake Eos on sACN, then roll it back', async () => {
+  const sock = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+  const data = new Uint8Array(512); data[0] = 200; data[8] = 77;
+  const cid = Buffer.alloc(16, 0xee);
+  for (let i = 0; i < 5; i++) {
+    await new Promise(r => sock.send(buildPacket({ cid, sourceName: 'ETC Eos', priority: 100, sequence: i, universe: 6, data }), SACN_PORT, '127.0.0.1', r));
+    await sleep(50);
+  }
+  sock.close();
+  const health = await get('/api/health');
+  assert.ok(health.sacnIn.sources.some(s => s.sourceName === 'ETC Eos'));
+  const r = await post('/api/spaces/interview/looks/standard/capture', { by: 'test' });
+  assert.equal(r.ok, true);
+  assert.equal(r.version, 2);
+  const rb = await post('/api/spaces/interview/looks/standard/rollback', { version: 1 });
+  assert.equal(rb.version, 3);
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'looks.json'), 'utf8'));
+  assert.equal(saved.interview.standard.versions.length, 3);
+  const log = fs.readFileSync(path.join(dataDir, 'events.log'), 'utf8');
+  assert.match(log, /"type":"save"/);
+});
+
+test('hits from Companion: fire, show the countdown, stop', async () => {
+  await get('/api/fire?space=main&look=night');
+  const r = await get('/api/chase?space=main&chase=niners');
+  assert.equal(r.ok, true);
+  await sleep(200);
+  const txt = await fetch(`${base}/api/companion/main`).then(r => r.text());
+  assert.match(txt, /^Hit: 49ers win · (19|20)s$/);
+  const st = await get('/api/state');
+  assert.deepEqual(st.spaces.find(x => x.id === 'main').hits.map(h => h.name), ['niners', 'warriors', 'disco', 'flash']);
+  const stop = await get('/api/chase/stop?space=main');
+  assert.equal(stop.returnTo, 'night');
+  const st2 = await get('/api/state');
+  assert.equal(st2.spaces.find(x => x.id === 'main').chase, null);
+  assert.equal(st2.node, 'A');
+  assert.equal(st2.peer.standalone, true);
+});
+
+// ---------- two real copies ----------
+function startCopy(node, port, peerPort, dir) {
+  const p = spawn(process.execPath, ['src/server.js', `--node=${node}`, `--peer=http://127.0.0.1:${peerPort}`, `--port=${port}`,
+    `--rosstalk=${port + 1}`, `--closures=${port + 2}`, `--data=${dir}`, '--no-sacn'], { cwd: ROOT, stdio: 'pipe' });
+  return p;
+}
+const at = port => ({
+  get: p => fetch(`http://127.0.0.1:${port}${p}`, { signal: AbortSignal.timeout(500) }).then(r => r.json()),
+  post: (p, b = {}) => fetch(`http://127.0.0.1:${port}${p}`, { method: 'POST', body: JSON.stringify(b), signal: AbortSignal.timeout(2000) }).then(r => r.json()),
+});
+async function waitFor(fn, ms = 6000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { try { if (await fn()) return true; } catch {} await sleep(100); }
+  return false;
+}
+
+test('two copies: the follower passes commands on, takes over when the leader dies, and the old leader comes back as follower', async () => {
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'lxA-')), dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'lxB-'));
+  const PA = 18280, PB = 18380, A = at(PA), B = at(PB);
+  let procA = startCopy('A', PA, PB, dirA);
+  const procB = startCopy('B', PB, PA, dirB);
+  try {
+    assert.ok(await waitFor(async () => (await A.get('/api/peer')).role === 'leader' && (await B.get('/api/peer')).role === 'follower'), 'A leads, B follows');
+    // a panel on B: run by A
+    const r = await B.post('/api/spaces/main/fire', { look: 'night', fade: 0, by: 'director on B' });
+    assert.equal(r.ok, true);
+    assert.equal((await A.get('/api/state')).spaces.find(s => s.id === 'main').look, 'night');
+    assert.ok(await waitFor(async () => (await B.get('/api/state')).spaces.find(s => s.id === 'main').look === 'night'));
+    const lv = await B.get('/api/levels?universes=1');
+    assert.equal(lv.universes['2'].priority, 140);
+    await sleep(1200); // A saves its state
+    // the leader dies hard
+    procA.kill('SIGKILL');
+    // a switcher cue reaches B while it is still following
+    const sock = net.connect(PB + 1, '127.0.0.1');
+    await new Promise(r => sock.on('connect', r));
+    sock.write('macro on STUDIO_A-AM\r\n');
+    sock.end();
+    assert.ok(await waitFor(async () => (await B.get('/api/peer')).role === 'leader', 4000), 'B takes over');
+    const stB = await B.get('/api/state');
+    assert.equal(stB.spaces.find(s => s.id === 'main').look, 'am', 'the cue sent during the takeover ran');
+    const logB = await B.get('/api/log');
+    assert.ok(logB.some(e => e.type === 'takeover' && /not answering/.test(e.reason)));
+    // the old leader restarts with its saved (now stale) state
+    procA = startCopy('A', PA, PB, dirA);
+    const seen = [];
+    assert.ok(await waitFor(async () => { const p = await A.get('/api/peer'); seen.push(p.role); return p.role === 'follower'; }), 'A comes back as follower');
+    assert.ok(!seen.includes('leader'), `A never led: ${seen.join(',')}`);
+    assert.equal((await B.get('/api/peer')).role, 'leader');
+    assert.ok(await waitFor(async () => (await A.get('/api/state')).spaces.find(s => s.id === 'main').look === 'am'));
+    // planned handover back to A
+    const h = await B.post('/api/peer/handover', { by: 'test' });
+    assert.equal(h.ok, true);
+    assert.equal((await A.get('/api/peer')).role, 'leader');
+  } finally {
+    procA.kill('SIGKILL'); procB.kill('SIGKILL');
+  }
+});

@@ -1,0 +1,14 @@
+{
+  "name": "studio-lighting-controller",
+  "version": "0.1.0",
+  "description": "Prototype unified studio lighting controller: RossTalk, contact closures and Stream Deck in, sACN out, director panel.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node src/server.js",
+    "sim": "node src/server.js --sim",
+    "test": "node --test test/*.test.js",
+    "demo": "node tools/build-demo.js"
+  }
+}

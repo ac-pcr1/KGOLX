@@ -1,0 +1,171 @@
+// Station profiles: every station file loads, its triggers all land, a new space is config only,
+// and a KFSN copy runs end to end (panel tabs, Companion, live feed).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { Engine } from '../src/engine.js';
+import { checkStation, resolvePanel } from '../src/station.js';
+import { handleRossTalk, handleClosure } from '../src/triggers.js';
+
+const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const stationsDir = path.join(ROOT, 'config/stations');
+const load = id => JSON.parse(fs.readFileSync(path.join(stationsDir, `${id}.json`), 'utf8'));
+const ids = fs.readdirSync(stationsDir).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+test('every station file loads with no errors', () => {
+  assert.deepEqual(ids.sort(), ['kfsn', 'kgo']);
+  for (const id of ids) {
+    const cfg = load(id);
+    const { errors } = checkStation(cfg);
+    assert.deepEqual(errors, [], id);
+    const e = new Engine(cfg);
+    assert.equal(e.station.id, id);
+  }
+});
+
+test('KFSN: a main studio and one FlashCam, on their own universes and tabs', () => {
+  const e = new Engine(load('kfsn'));
+  assert.deepEqual([...e.spaces.keys()], ['main', 'flashcam1']);
+  assert.deepEqual(e.spaces.get('main').universes.map(Number), [1, 2]);
+  assert.deepEqual(e.spaces.get('flashcam1').universes.map(Number), [3]);
+  const st = e.state();
+  assert.equal(st.station.name, 'KFSN ABC30 Fresno');
+  assert.equal(st.panel.title, 'KFSNLX');
+  assert.deepEqual(st.panel.tabs.map(t => [t.id, t.view]), [['main', 'space'], ['flashcam', 'grid']]);
+  const main = st.spaces.find(s => s.id === 'main');
+  assert.deepEqual(main.dayparts, ['am', 'midday', 'pm', 'night']);
+  assert.deepEqual(main.hits.map(h => h.name), ['bigwin', 'flash']);
+});
+
+test('every mapped RossTalk string and closure in every station does what it says', () => {
+  for (const id of ids) {
+    const cfg = load(id);
+    for (const text of Object.keys(cfg.triggers.rosstalk || {})) {
+      if (text.startsWith('_')) continue;
+      const e = new Engine(structuredClone(cfg));
+      const r = handleRossTalk(e, cfg.triggers, text);
+      assert.notEqual(r?.ok, false, `${id}: "${text}" → ${r?.message}`);
+    }
+    for (const n of Object.keys(cfg.triggers.closures || {})) {
+      const e = new Engine(structuredClone(cfg));
+      const r = handleClosure(e, cfg.triggers, n, 'closed');
+      assert.notEqual(r?.ok, false, `${id}: closure ${n} → ${r?.message}`);
+    }
+  }
+});
+
+test('a bad station file is refused with every problem listed', () => {
+  const cfg = load('kfsn');
+  cfg.spaces[0].dayparts.push('dawn');
+  cfg.spaces[0].hits.push('fireworks');
+  cfg.triggers.rosstalk['macro on KFSN-WX'] = { space: 'weather', look: 'on' };
+  cfg.triggers.closures['3'] = { space: 'main', look: 'nope' };
+  cfg.panel.tabs.push({ id: 'log', label: 'x', spaces: ['main'] });
+  const { errors } = checkStation(cfg);
+  assert.equal(errors.length, 5, errors.join('\n'));
+  assert.throws(() => new Engine(cfg), /5 problems/);
+});
+
+test('two spaces on the same universe and channel give a warning, not a failure', () => {
+  const cfg = load('kfsn');
+  cfg.spaces[1].universe = 1;
+  const e = new Engine(cfg);
+  assert.ok(e.warnings.some(w => /Universe 1 channel 1 is patched in both main and flashcam1/.test(w)), e.warnings.join('\n'));
+});
+
+test('adding a space is a config-only change: it gets output, a tab, triggers and the feed', () => {
+  const cfg = load('kfsn');
+  // exactly what the README says to add
+  cfg.spaces.push({
+    id: 'weather', name: 'Weather Wall', kind: 'set', universe: 4, priority: 150, idleShutoffMin: 120,
+    groups: { key: { ch: '1-6' }, fill: { ch: '7-12' } },
+    presets: ['standard', 'severe'],
+    looks: {
+      standard: { label: 'Standard', fade: 2, groups: { key: 80, fill: 50 } },
+      severe: { label: 'Severe weather', fade: 1, groups: { key: 100, fill: 70 } },
+      work: { label: 'Work light', fade: 0, groups: { key: 100, fill: 100 } },
+      off: { label: 'Off', fade: 2, groups: {} },
+    },
+  });
+  cfg.triggers.rosstalk['macro on KFSN-WX-SEVERE'] = { space: 'weather', look: 'severe' };
+  cfg.spaces.push({ id: 'flashcam2', name: 'FlashCam 2', kind: 'onoff', universe: 5, groups: { all: { ch: '1-4' } }, looks: { on: { label: 'On', fade: 1, groups: { all: 80 } }, off: { label: 'Off', fade: 1, groups: {} } } });
+  cfg.panel.tabs.find(t => t.id === 'flashcam').spaces.push('flashcam2');
+  const e = new Engine(cfg, { now: () => 0 });
+  assert.deepEqual(checkStation(cfg).warnings, []);
+  handleRossTalk(e, cfg.triggers, 'macro on KFSN-WX-SEVERE');
+  e.fire('flashcam2', 'on', { source: 'panel', fade: 0 });
+  e.tick(); e.now = () => 5000; e.tick();
+  assert.equal(e.outputs()[4].data[0], 255);
+  assert.equal(e.outputs()[5].data[0], Math.round(80 * 2.55));
+  const p = resolvePanel(cfg);
+  assert.deepEqual(p.tabs.map(t => t.id), ['main', 'flashcam', 'weather'], 'a space left out of the tabs still gets one');
+  assert.deepEqual(p.tabs.find(t => t.id === 'flashcam').spaces, ['flashcam1', 'flashcam2']);
+  assert.equal(Math.round(e.groupLevels().weather.master), 85, "the feed carries it (key 100, fill 70)");
+});
+
+test('with no panel block, tabs come from the spaces and on/off spaces share one', () => {
+  const cfg = load('kgo');
+  delete cfg.panel;
+  const p = resolvePanel(cfg);
+  assert.deepEqual(p.tabs.map(t => t.id), ['main', 'greenscreen', 'interview', 'rooftop', 'onoff']);
+  assert.equal(p.tabs.at(-1).view, 'grid');
+  assert.equal(p.tabOf.flashcam3, 'onoff');
+});
+
+// ---------- a real KFSN copy ----------
+test('KFSN server: --station=kfsn, panel tabs, Companion hits, live feed, RossTalk', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lxK-'));
+  const P = 18480;
+  const proc = spawn(process.execPath, ['src/server.js', '--station=kfsn', `--port=${P}`, `--rosstalk=${P + 1}`, `--closures=${P + 2}`, `--data=${dir}`, '--no-sacn', '--sim'], { cwd: ROOT, stdio: 'pipe' });
+  let out = '';
+  proc.stdout.on('data', d => { out += d; });
+  proc.stderr.on('data', d => { out += d; });
+  const get = p => fetch(`http://127.0.0.1:${P}${p}`).then(r => (r.headers.get('content-type') || '').includes('json') ? r.json() : r.text());
+  try {
+    for (let i = 0; i < 50 && !/Director panel/.test(out); i++) await sleep(100);
+    assert.match(out, /KFSNLX .*station KFSN ABC30 Fresno/);
+    const st = await get('/api/state');
+    assert.equal(st.station.id, 'kfsn');
+    assert.deepEqual(st.spaces.map(s => s.id), ['main', 'flashcam1']);
+    assert.equal(st.spaces[0].look, 'am', 'simulation start comes from the station file');
+    assert.deepEqual(st.panel.tabs.map(t => t.label), ['Main Studio', 'FlashCam']);
+    // Companion: no space given means the station's hit space
+    const r = await get('/api/chase?chase=flash');
+    assert.equal(r.ok, true);
+    assert.match(await get('/api/companion/main'), /^Hit: Flash · \ds$/);
+    await get('/api/chase/stop');
+    // RossTalk
+    const sock = net.connect(P + 1, '127.0.0.1');
+    await new Promise(res => sock.on('connect', res));
+    sock.write('macro on KFSN-BREAKING\r\n'); sock.end();
+    await sleep(200);
+    assert.equal((await get('/api/state')).spaces[0].look, 'breaking');
+    // live feed (what KGO 3D reads): hello and levels carry the station
+    const ws = new WebSocket(`ws://127.0.0.1:${P}/ws`);
+    const msgs = [];
+    ws.onmessage = e => msgs.push(JSON.parse(e.data));
+    for (let i = 0; i < 30 && !msgs.some(m => m.type === 'levels'); i++) await sleep(100);
+    ws.close();
+    const hello = msgs.find(m => m.type === 'hello');
+    assert.equal(hello.station.id, 'kfsn');
+    assert.deepEqual(hello.spaces.map(s => s.id), ['main', 'flashcam1']);
+    assert.equal(msgs.find(m => m.type === 'levels').station, 'kfsn');
+    assert.ok(fs.existsSync(path.join(dir, 'events.log')));
+  } finally {
+    proc.kill('SIGKILL');
+  }
+});
+
+test('an unknown station name stops with the list of stations', async () => {
+  const proc = spawn(process.execPath, ['src/server.js', '--station=wxyz', '--port=18499', '--no-sacn'], { cwd: ROOT, stdio: 'pipe' });
+  let err = '';
+  proc.stderr.on('data', d => { err += d; });
+  const code = await new Promise(res => proc.on('exit', res));
+  assert.equal(code, 2);
+  assert.match(err, /Stations here: kfsn, kgo|Stations here: kgo, kfsn/);
+});

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sACN Output Monitor</title>
+<style>
+body{margin:0;background:#0e1014;color:#e8eaed;font:13px system-ui,sans-serif;padding:14px}
+h1{font-size:16px;margin:0 0 4px}.muted{color:#8b93a1}
+.u{margin:14px 0}.u h2{font-size:13px;margin:0 0 6px;color:#8b93a1;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:2px}
+.c{font:10px ui-monospace,Menlo,monospace;text-align:center;padding:3px 0;border-radius:3px;background:#1c2027;color:#59606c}
+.c.on{color:#111}
+</style></head><body>
+<h1>sACN output monitor</h1>
+<div class="muted" id="st">Connecting…</div>
+<div id="us"></div>
+<script>
+const us = document.getElementById('us'), st = document.getElementById('st');
+const cells = {};
+function connect() {
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'hello', client: 'output-monitor' })); ws.send(JSON.stringify({ type: 'subscribe', universes: true, events: false })); st.textContent = 'Live. Each cell is one DMX address (value 0-255).'; };
+  ws.onclose = () => { st.textContent = 'Disconnected, retrying…'; setTimeout(connect, 1500); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type !== 'levels' || !m.universes) return;
+    for (const [u, o] of Object.entries(m.universes)) {
+      if (!cells[u]) {
+        const g = document.createElement('div'); g.className = 'grid';
+        cells[u] = { h: document.createElement('h2'), list: [] };
+        for (let i = 0; i < 512; i++) { const c = document.createElement('div'); c.className = 'c'; c.title = `${u}/${i + 1}`; g.append(c); cells[u].list.push(c); }
+        const box = document.createElement('div'); box.className = 'u'; box.append(cells[u].h, g); us.append(box);
+      }
+      const data = Uint8Array.from(atob(o.data), ch => ch.charCodeAt(0));
+      cells[u].h.textContent = `Universe ${u} · priority ${o.priority}`;
+      data.forEach((v, i) => { const c = cells[u].list[i]; const t = v ? String(v) : '·'; if (c.textContent !== t) { c.textContent = t; c.className = v ? 'c on' : 'c'; c.style.background = v ? `hsl(220 80% ${20 + v / 255 * 55}%)` : ''; } });
+    }
+  };
+}
+connect();
+</script></body></html>

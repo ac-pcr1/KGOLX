@@ -1,0 +1,304 @@
+# KGOLX: studio lighting controller (prototype)
+
+One controller for every lit space: Studio, Green Screen VR, Interview, Rooftop and the Flash cameras (Flashcam, Tricaster/Stream, East37). It is
+meant to replace both the Q server and Eos for day-to-day running. Looks and hits fire from the switcher (RossTalk),
+contact closures, Stream Decks (Companion) or the director panel, and go out as sACN. Two copies run side by side and
+take over from each other. Live levels go out on a WebSocket so KGO 3D can light its virtual studios to match.
+
+One codebase serves any station. Everything station-specific (spaces, universes, looks, hits, triggers, panel tabs)
+lives in one station file under `config/stations/`. KGO and KFSN (Fresno: a main studio and one FlashCam for now) are
+the two profiles so far. See "Stations" below.
+
+Everything here runs locally with simulated studios. No outside services, no dependencies: Node 20 or newer only.
+A Rust build of the same controller, with the same config, API and panel, is in `rust/` (see `rust/README.md`).
+
+## Run it
+
+```
+node src/server.js --sim                    # KGO (the default station)
+node src/server.js --station=kfsn --sim     # KFSN
+```
+
+- Director panel: http://localhost:8080/
+- sACN output monitor: http://localhost:8080/monitor
+- Live feed for visualizers: ws://localhost:8080/ws
+- RossTalk: TCP 7788. Contact closures: UDP 7789. sACN out: universes 1 to 11, priority 150.
+
+`--sim` starts the looks named in the station file's `simulation` block, and a simulated light sensor for any space
+that has one (KGO's rooftop: move it from the Rooftop tab). Without it the controller starts dark and waits for
+triggers.
+
+Other options: `--station=kgo` (or `LX_STATION=kgo`), `--config=path/to/station.json` (any file in place of a named
+station), `--port=8080`, `--data=dir` (saved looks, state and the event log; default `data/<station>/`),
+`--unicast=10.x.x.x` (send sACN to one node instead of multicast), `--iface=10.x.x.x` (network card for multicast),
+`--no-sacn`, `--token=secret` (require a token on every command; GET commands take `&token=`; both copies need the
+same token), and `--node=A --peer=http://other-copy:8080` (run as one of two copies, see Redundancy below).
+
+Try it from a terminal while the panel is open:
+
+```
+node tools/send.js rosstalk "macro on STUDIO_A-ATG"
+node tools/send.js rosstalk "GPI 2"
+node tools/send.js closure 2 close
+node tools/send.js closure 8 close        # work light everywhere
+node tools/send.js rosstalk "macro on STUDIO_A-HIT2"   # Super Bowl hit
+```
+
+Tests: `npm test` (engine, hits, RossTalk, closures, sACN capture from a fake Eos, WebSocket feed, rollback, the
+two-copy failover in memory with a fake clock and with two real server processes, and the station profiles: every
+station file loads, every trigger in it lands, KFSN fails over mid-hit, a new space added in config alone works, and
+a KFSN server answers the panel, Companion, RossTalk and the feed).
+
+Demo without a server: `npm run demo` writes `dist/demo-kgo.html` (also `dist/demo.html`) and `dist/demo-kfsn.html`,
+one file per station with the panel and the engine running in the browser. Good for showing people; nothing leaves
+the page.
+
+## How it decides
+
+- **Universes**: Studio (space id `main`) comes from the KGO Eos show: 1 house lighting on direct dimmers, 2 talent,
+  3 set, 4 overflow (empty in the show). The other spaces get one universe each: Green Screen 5, Interview 6,
+  Rooftop 7, Flash 1 to 4 (Flashcam, Tricaster/Stream, East37, spare) on 8 to 11; those are still placeholders.
+  A space's `universe` applies to all its groups; a group's own `u` overrides it.
+- **Looks** are per space, in the station file (`config/stations/kgo.json`), as group levels or as DMX addresses
+  (`channels`, percent). Studio's looks are imported from Eos (see below): dayparts Morning, Midday, Afternoon,
+  Afternoon 2, Night, and specials ATG, Dubs ATG, Election, BTH, Promo, Interview.
+- **Hits** (Studio): a short bank of chases for big sports moments, from the Eos effects: 49ers win, Warriors win,
+  ATG disco and Promo flash. A hit's steps change only the addresses or groups they name, so talent light stays as
+  the look had it. A hit runs for its set time and then fades back to the look that was up; a looping hit runs until
+  stopped; Stop ends either early. Hits obey on-air lockout like looks, are refused while the work light is on, and the
+  work light stops a running hit. Firing a look ends a hit. Every start and stop is logged.
+- **On-air lockout**: when a space is on air (closure 1, the `ONAIR` RossTalk command, or the panel), the panel and
+  Stream Decks are refused. The switcher, GPIs, closures and the rundown still fire. The panel can override after a
+  confirm; every override is logged.
+- **Work light** (panic): instant, sent at sACN priority 200 so it wins over everything. Release fades back to the
+  look that was up.
+- **Timed shutoff**: each space has an idle time (Interview 90 min, Rooftop 60, Green Screen 120, FlashCams 4 h,
+  Studio never). A warning shows 5 minutes before; "Keep on" resets it. Never while on air.
+- **Rooftop sensor**: ambient lux maps to a level on a curve, smoothed over about a minute, then the output blends
+  between the two presets either side of that level (so 65% sits between P2 and P3). Trim, hold, floor and ceiling
+  on the Rooftop tab.
+- **Green screen trims**: backing evenness, talent key and spill/backlight, each plus or minus 50% on top of the look.
+- **Color temperature**: per space, or "Match color temp" in the header sets every space with CCT control at once.
+- **Version history**: saving over a look keeps the old one. Rollback copies an old version forward as a new
+  version, so nothing is ever lost. Everything lands in `data/events.log` (one JSON line per event).
+- **Capture from Eos**: fire a cue on Eos, then Looks & history > name it > "Capture from Eos". The controller
+  listens to sACN from other consoles on its universes and saves what Eos is sending as the look.
+- **Redundancy**: two copies of KGOLX back each other up. See below.
+
+## Stations
+
+Every station runs the same code. A station file holds everything that differs:
+
+| Block | What it holds |
+| --- | --- |
+| `station` | `id` (matches the file name) and the name shown on the panel |
+| `controller` | controller name (panel title, sACN source name), ports, sACN priorities, redundancy timing |
+| `panel` | tabs in order (`{id, label, spaces: [...]}`), optional notes under a space's controls |
+| `simulation` | starting looks for `--sim` and the demo page only |
+| `spaces` | each lit space: universe, channel groups, looks, and optionally dayparts, specials, presets, hits and chases, trims, CCT, a light sensor, idle shutoff |
+| `triggers` | RossTalk strings, GPIs, Companion `CC` buttons and contact closures, each mapped to an action |
+
+`config/stations/kgo.json` is KGO. `config/stations/kfsn.json` is KFSN: a Main Studio on universes 1 and 2 (talent,
+set) with placeholder dayparts, two specials and two placeholder hits, and one FlashCam on universe 3. All of KFSN's
+patch, looks, hits and macro names are placeholders until KFSN sends its show file or patch sheet.
+
+The panel builds itself from the file: a space with dayparts, specials or presets gets those rows, one with chases gets
+the Hits row, trims, a light sensor and CCT get their controls, and several on/off spaces on one tab show as a grid of
+cards. Redundancy, hits, Companion and the live feed work the same for every station. Both copies of a pair must run
+the same station: a copy refuses a peer running another station's file and says so in the health line.
+
+The controller checks the station file before it starts and refuses to run if a trigger, tab, daypart, special, preset
+or hit names a space, look or chase that isn't there (listing every problem), so a typo shows up at startup rather than
+as a dead button on air. Two spaces patched on the same universe and channel start, with a warning.
+
+### Adding a space or a station
+
+Adding a space is a change to the station file only; no code changes:
+
+1. Add the space to `spaces`. The least it needs:
+   ```json
+   {
+     "id": "weather", "name": "Weather Wall", "kind": "set", "universe": 4, "priority": 150, "idleShutoffMin": 120,
+     "groups": { "key": { "ch": "1-6" }, "fill": { "ch": "7-12" } },
+     "presets": ["standard", "severe"],
+     "looks": {
+       "standard": { "label": "Standard", "fade": 2, "groups": { "key": 80, "fill": 50 } },
+       "severe":   { "label": "Severe weather", "fade": 1, "groups": { "key": 100, "fill": 70 } },
+       "work":     { "label": "Work light", "fade": 0, "groups": { "key": 100, "fill": 100 } },
+       "off":      { "label": "Off", "fade": 2, "groups": {} }
+     }
+   }
+   ```
+   `id` is what triggers, Companion URLs and the feed use. Use a universe of its own (or a group's `u` to share one).
+   Optional: `dayparts`/`specials`/`presets` (rows of look buttons), `hits` with `chases` (copy one from KGO's main
+   studio), `trims`, `cct`, `sensor` (copy KGO's rooftop). An on/off space (a FlashCam) is `"kind": "onoff"` with
+   looks `on`, `off` and `work`.
+2. Map its triggers under `triggers` if the switcher, a GPI or a closure should fire it, for example
+   `"macro on KFSN-WX-SEVERE": { "space": "weather", "look": "severe" }`.
+3. Optional: add it to a tab in `panel.tabs`. A space in no tab gets a tab of its own at the end; a second FlashCam
+   goes in the existing FlashCam tab's `spaces` list to share its grid.
+4. Restart both copies (stop the follower first, then hand over and restart the other). Check the console for
+   warnings.
+
+A new station is a new file: copy `config/stations/kfsn.json` to `config/stations/<id>.json`, set `station.id` to
+`<id>`, rename the controller, and edit its spaces and triggers. Run it with `--station=<id>`; `npm test` checks every
+station file in the folder, and `npm run demo` builds a demo page for it.
+
+## Redundancy: two copies
+
+Run one copy on each of two machines:
+
+```
+node src/server.js --node=A --peer=http://LX-B:8080
+node src/server.js --node=B --peer=http://LX-A:8080
+```
+
+- **One leads, one follows.** The leader runs every command and sends sACN at the space priority (150). The follower
+  copies the leader's whole state five times a second (looks, fades in progress, hits, on air, trims, sensor, saved
+  looks) and sends the same levels at 140, so a node that loses the leader's stream is already hearing the same look.
+- **Both hear every trigger.** Point switchers, GPI boxes and Companion at both copies (or at a shared address).
+  The leader runs each RossTalk line or closure; the follower holds it until it sees the leader ran it, forwards it if
+  the leader missed it, and runs it itself if it takes over first. Panel and Companion commands sent to the follower
+  are passed to the leader. A cue is run once, not twice.
+- **Takeover.** If the leader stops answering for 1.5 s (`controller.redundancy.failoverMs`), the follower takes over
+  at the next term, carrying on whatever was up, hits mid-chase included. Each takeover is logged with its reason, shows
+  in the header (Copy A · LEADING / following / syncing) and the health line, and in Companion at
+  `/api/companion-peer`.
+- **A copy that restarts** sends nothing while it syncs. If the other copy is leading it copies its state and follows;
+  it never takes the lead back on its own. If nobody answers within 3 s (`startupGraceMs`) it leads alone with the
+  last look it saved (`data/state.json`).
+- **Handover** on purpose (before maintenance): "Hand over to B" in the panel's health line, or
+  `POST /api/peer/handover`. The lights don't change.
+- **If both copies stop**, there is no third source any more (Eos is no longer part of failover). What the lights do
+  then is up to each node's loss-of-data setting: hold last look, fade, or go dark. Set the nodes to hold last look,
+  and check that on the real nodes, since this prototype has not been tested on them.
+- **Eos capture** stays as a tool: Looks & history > Capture from Eos still records a cue from Eos as a look.
+
+## Stream Deck through Companion
+
+Use Companion's **Generic HTTP** module pointed at the controller, one GET per button:
+
+| Button | URL |
+| --- | --- |
+| Night | `http://CONTROLLER:8080/api/fire?space=main&look=night` |
+| ATG | `http://CONTROLLER:8080/api/fire?space=main&look=atg` |
+| FlashCam 1 on | `http://CONTROLLER:8080/api/fire?space=flashcam1&look=on` |
+| Work light all | `http://CONTROLLER:8080/api/panic` (release: `/api/release`) |
+| Backing trim +5% | `http://CONTROLLER:8080/api/trim?space=greenscreen&group=backing&step=5` |
+| Hit: 49ers win | `http://CONTROLLER:8080/api/chase?space=main&chase=niners` |
+| Hit: Super Bowl | `http://CONTROLLER:8080/api/chase?space=main&chase=superbowl` |
+| Hit: Series win (loops) | `http://CONTROLLER:8080/api/chase?space=main&chase=series` |
+| Hit: Flash | `http://CONTROLLER:8080/api/chase?space=main&chase=flash` |
+| Stop hit | `http://CONTROLLER:8080/api/chase/stop?space=main` |
+
+The URLs are the same at every station, with that station's space ids (KFSN: `main` and `flashcam1`). `/api/chase` with no `space` uses the station's first space with hits. Add `&loop=1` to run any hit until stopped. For a button label that shows what's up, poll
+`http://CONTROLLER:8080/api/companion/main` (plain text such as `Night · ON AIR` or `Hit: Big win · 14s`), and
+`/api/companion-peer` for which copy leads. Companion's own RossTalk listener also works: map `CC page/row/col` under
+`triggers.cc`. Either copy answers these; the follower passes them to the leader.
+
+On the switcher, hits are `macro on STUDIO_A-HIT1` to `HIT4` and `macro on STUDIO_A-HITSTOP`, plus the built-in
+`CHASE main niners` and `STOPCHASE main`. Closure 5 fires 49ers win and closure 6 stops it (placeholder inputs).
+
+## Importing the Eos show
+
+`tools/eos-import.js` reads an Eos ASCII export (File, Export, ASCII on the console) and rewrites the Studio space of
+the KGO station file. What maps where lives in `config/eos/kgo.map.json`; edit that, not the station file, and rerun:
+
+    node tools/eos-import.js KGO_Studio.asc            # dry run
+    node tools/eos-import.js KGO_Studio.asc --write    # writes config/stations/kgo.json and config/eos/kgo.report.md
+
+- Patch: every fixture is rendered through its Eos personality to DMX addresses, so a look is a list of addresses and
+  levels. Virtual-intensity fixtures (Cineo, LED tape and similar) get their colour emitters scaled by intensity.
+- Looks: a cue, or cues layered the way the Eos macros run faders (the later list takes the channels it holds).
+  Intensity comes from each cue's tracked levels; other parameters track through the list from home, and palette and
+  preset references are looked up.
+- Groups: each Eos group becomes one KGOLX group per universe it touches.
+- Hits: Eos effects become chases on a base look (palette steps, flashes, a six-hue stand-in for rainbow effects).
+- The report (`config/eos/kgo.report.md`, not in git) lists the patch, what was imported, every labelled cue left out,
+  and the questions still open. The raw show export is not kept in the repo.
+- Not carried over: dimmer curves, effects running inside a look, and Eos fade profiles (KGOLX crossfades every
+  address linearly, including snap parameters).
+
+## Live feed for KGO 3D and other visualizers
+
+Connect to `ws://CONTROLLER:8080/ws`. The feed is read only: it never takes commands.
+
+Messages from the controller (JSON text frames):
+
+- `hello` on connect: `{type, protocol: 1, controller, station: {id, name}, role, node, spaces: [{id, name, kind, groups: {key: {u, ch: [..]}}, cct}], universes}`
+- `levels` up to 20 times a second while anything is fading, once a second otherwise:
+  `{type, seq, t, station, spaces: {main: {master, groups: {key: 85, fill: 60, ...}, cct: 5600, work, look, onAir, fading, chase}}}`.
+  Levels are percent. `work` is true while the work light is on; `chase` names the hit running, or is null.
+  Both copies serve the same feed, so a visualizer can connect to either.
+- `state` when anything changes (looks, on air, trims, sensor, shutoff timers): the same object `/api/state` returns.
+- `event` for each log entry (fires, refusals, overrides, saves, rollbacks).
+
+Messages you can send: `{type: "hello", client: "KGO 3D"}` (names you in the panel's health line),
+`{type: "subscribe", universes: true}` (adds raw DMX per universe to every `levels` message, base64, with its sACN
+priority), `{type: "ping"}`.
+
+A minimal client:
+
+```js
+const ws = new WebSocket('ws://localhost:8080/ws');
+ws.onopen = () => ws.send(JSON.stringify({ type: 'hello', client: 'My visualizer' }));
+ws.onmessage = e => {
+  const m = JSON.parse(e.data);
+  if (m.type !== 'levels') return;
+  const main = m.spaces.main;               // percent, 0-100
+  keySpot.intensity = main.groups.key / 100 * 2;
+  cyc.material.emissive.setRGB(main.groups.cycR / 100, main.groups.cycG / 100, main.groups.cycB / 100);
+};
+```
+
+### KGO 3D lighting link
+
+`public/kgo3d-lighting-link.js` is a drop-in for the KGO 3D site, written to its add-on pattern (load it after a
+viewer's script, like `lib/control-room.js`). Nothing in the KGO 3D repo has been changed. To try it, copy the file
+to `lib/` and add `<script src="../lib/kgo3d-lighting-link.js"></script>` after the viewer, or let `tools/build.py`
+add it the way it adds the control-room tag.
+
+It stays idle until linked: a **Lighting** button (bottom right) asks for the feed address, or open a viewer with
+`?lx=ws://CONTROLLER:8080/ws`. The address is remembered on that device. Then:
+
+- **Roof deck viewer**: the Set A and Set B studio fixtures (the viewer's `STUDIO` spot lights) follow the
+  Rooftop space's key level, with the viewer's own 1.5 s dimmer ease. Unlink and the viewer's sun-based level returns.
+- **Studio 1 (900 Front)**: the viewer has no studio lights, so the link makes the set glow: `SET_fixtures` by the
+  look's overall level, downlights and portrait glow by practicals, `SET_walls` by the cyc colour, set surfaces by
+  key with colour temperature, `SET_greenscreen` by the green screen backing, and `FlashCam_desk` by FlashCam 1.
+- The mapping is a table at the top of the file (`MAP`), or set `window.KGO_LX_MAP` before it loads.
+- Other stations: the feed is the same, and rules for spaces a station doesn't have are skipped (a KFSN feed leaves
+  the roof deck on its own sun-based level). A KFSN viewer would set its own `KGO_LX_MAP`; `hello.station` says which
+  station is talking.
+  `window.KGOLighting.on(fn)` hands every message to your own code for anything else.
+
+It was tested against a stand-in page using KGO 3D's own `lib/three.min.js` and the same globals the viewers use,
+not inside the real viewers, which need a GPU browser.
+
+## Files
+
+- `config/stations/kgo.json`, `config/stations/kfsn.json`: one file per station (spaces, universes, channel groups,
+  looks, hits, triggers, panel tabs, redundancy timing)
+- `src/station.js`: checks a station file, works out the panel tabs and the simulation start
+- `src/engine.js`: looks, fades, lockout, work light, shutoff, sensor, trims, CCT, versions, hits, state snapshots
+  (also runs in the browser)
+- `src/peer.js`: the two-copy logic (roles, terms, takeover, matching triggers, handover)
+- `src/commands.js`: one command shape for every change, so either copy can run it or pass it on
+- `src/server.js`: HTTP API, director panel, WebSocket feed, main loop
+- `src/triggers.js`: the trigger map; `src/inputs.js`: RossTalk and closure listeners; `src/sacn.js`: E1.31 send and
+  receive; `src/ws.js`: WebSocket server
+- `rust/`: the same controller in Rust
+- `public/`: director panel, output monitor, demo backend, KGO 3D link
+- `tools/`: test sender, demo builder, Eos importer; `config/eos/`: the import map; `test/`: tests
+
+## Not built yet
+
+- KFSN's real patch, looks, hits and switcher macro names: waiting on KFSN.
+- Green Screen, Interview, Rooftop and Flash patches: still placeholders (the Eos show patches the chroma and
+  interview sets inside Studio's universes 2 and 3).
+- MOS rundown device for ENPS/iNews: for now the rundown fires through OverDrive/switcher RossTalk.
+- A real light sensor: the rooftop takes readings at `POST /api/spaces/rooftop/sensor {"lux": n}`; a sensor box
+  (for example an IoCore2 0-10 V input) would post there.
+- User logins and permissions (a shared token only).
+- Failover tested on real nodes and switches (it is tested here between two processes on one machine), and each
+  node's behaviour when both copies stop.

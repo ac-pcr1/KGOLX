@@ -1,0 +1,909 @@
+//! Core engine: looks, fades, on-air lockout, work light (panic), timed shutoff, rooftop sensor,
+//! green screen trims, color temperature, versioned looks with rollback, chases (the main studio's hits),
+//! and whole-state snapshots for the peer copy. A line-for-line port of src/engine.js.
+use crate::config::{ChaseDef, Config, Controller, LookDef, SpaceCfg};
+use crate::util::{clamp, iso, js_round, num, round1};
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+
+pub const SOURCES_ALLOWED_ON_AIR: [&str; 7] = ["rosstalk", "gpi", "cc", "closure", "rundown", "shutoff", "system"];
+pub type Frames = BTreeMap<u16, Vec<f32>>;
+pub type Clock = Box<dyn Fn() -> f64 + Send>;
+
+pub fn parse_channels(spec: &Value) -> Result<Vec<u16>, String> {
+    match spec {
+        Value::Array(a) => {
+            let mut out = vec![];
+            for x in a { out.extend(parse_channels(x)?); }
+            Ok(out)
+        }
+        Value::Number(n) => {
+            let c = n.as_f64().unwrap_or(0.0);
+            if !(1.0..=512.0).contains(&c) { return Err(format!("Channel out of range: {}", c)); }
+            Ok(vec![c as u16])
+        }
+        Value::String(s) => parse_channel_str(s),
+        _ => Err(format!("Bad channel list: {}", spec)),
+    }
+}
+pub fn parse_channel_str(s: &str) -> Result<Vec<u16>, String> {
+    let mut out = vec![];
+    for part in s.split(',') {
+        let p = part.trim();
+        let (range, step) = match p.split_once('/') { Some((r, st)) => (r, Some(st)), None => (p, None) };
+        let (a, b) = match range.split_once('-') { Some((a, b)) => (a, Some(b)), None => (range, None) };
+        let pa = |x: &str| -> Result<i64, String> {
+            if x.is_empty() || !x.bytes().all(|c| c.is_ascii_digit()) { return Err(format!("Bad channel list: {}", part)); }
+            x.parse::<i64>().map_err(|_| format!("Bad channel list: {}", part))
+        };
+        let a = pa(a)?;
+        let b = match b { Some(b) => pa(b)?, None => a };
+        let step = match step { Some(s) => pa(s)?, None => 1 };
+        if step < 1 { return Err(format!("Bad channel list: {}", part)); }
+        let mut c = a;
+        while c <= b {
+            if !(1..=512).contains(&c) { return Err(format!("Channel out of range: {}", c)); }
+            out.push(c as u16);
+            c += step;
+        }
+    }
+    Ok(out)
+}
+
+/// Piecewise-linear on log10(lux + 1), so dusk and night get most of the resolution.
+pub fn lux_to_level(curve: &[(f64, f64)], lux: f64) -> f64 {
+    let x = (lux.max(0.0) + 1.0).log10();
+    let pts: Vec<(f64, f64)> = curve.iter().map(|(l, v)| ((l + 1.0).log10(), *v)).collect();
+    if pts.is_empty() { return 0.0; }
+    if x <= pts[0].0 { return pts[0].1; }
+    for i in 1..pts.len() {
+        if x <= pts[i].0 {
+            let (x0, y0) = pts[i - 1];
+            let (x1, y1) = pts[i];
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+        }
+    }
+    pts[pts.len() - 1].1
+}
+
+#[derive(Debug, Clone)]
+pub struct Group { pub u: u16, pub ch: Vec<u16> }
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Sensor {
+    pub auto: bool,
+    pub lux: Option<f64>,
+    pub smooth: Option<f64>,
+    pub hold: bool,
+    pub trim: f64,
+    pub floor: f64,
+    pub ceiling: f64,
+    pub level: Option<f64>,
+    pub applied: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Chase {
+    pub name: String,
+    pub step: usize,
+    pub step_at: f64,
+    pub started_at: f64,
+    pub ends_at: Option<f64>,
+    pub looped: bool,
+    pub prev_look: Option<String>,
+    pub source: String,
+    pub by: String,
+}
+
+pub struct Space {
+    pub cfg: SpaceCfg,
+    pub id: String,
+    pub groups: IndexMap<String, Group>,
+    pub universes: Vec<u16>,
+    pub chases: IndexMap<String, ChaseDef>,
+    pub look: Option<String>,
+    pub on_air: bool,
+    pub panic: bool,
+    pub linked_to: Option<String>,
+    pub cur: Frames,
+    pub from: Frames,
+    pub target: Frames,
+    pub fade_start: f64,
+    pub fade_ms: f64,
+    pub fading: bool,
+    pub trims: IndexMap<String, f64>,
+    pub cct: Option<f64>,
+    pub sensor: Option<Sensor>,
+    pub last_activity: f64,
+    pub shutoff_warned: bool,
+    pub chase: Option<Chase>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Version { pub v: u32, pub at: String, pub by: String, #[serde(default)] pub note: String, pub def: LookDef }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LookRec { pub current: u32, pub versions: Vec<Version> }
+pub type Looks = IndexMap<String, IndexMap<String, LookRec>>;
+
+/// Who asked, from where, and whether an on-air override was confirmed.
+#[derive(Debug, Clone)]
+pub struct Opts { pub source: String, pub by: String, pub override_: bool }
+impl Opts {
+    pub fn new(source: &str) -> Self { Opts { source: source.into(), by: source.into(), override_: false } }
+    pub fn by(source: &str, by: &str) -> Self { Opts { source: source.into(), by: by.into(), override_: false } }
+    pub fn with_override(mut self, o: bool) -> Self { self.override_ = o; self }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SensorMode { pub auto: Option<bool>, pub hold: Option<bool>, pub trim: Option<f64>, pub floor: Option<f64>, pub ceiling: Option<f64> }
+
+pub struct OutUniverse { pub data: [u8; 512], pub priority: u8 }
+
+pub type R = Result<Value, String>;
+
+pub struct Engine {
+    pub ctl: Controller,
+    pub now: Clock,
+    /// 'leader' sends at the space priority, 'follower' at the backup priority, 'syncing' sends nothing.
+    pub output_role: String,
+    /// a follower mirrors the leader: no sensor, shutoff or hit-timer decisions of its own
+    pub passive: bool,
+    pub looks_tag: String,
+    pub spaces: IndexMap<String, Space>,
+    pub looks: Looks,
+    /// new log entries; the owner drains them (file, WebSocket, recent list)
+    pub logs: Vec<Value>,
+    /// something changed that the panel should see
+    pub changed: bool,
+    /// saved looks changed and should be written to looks.json
+    pub looks_dirty: bool,
+    /// station profile: {id, name}, the panel layout, and warnings from checking the station file
+    pub station: (String, String),
+    pub panel: Value,
+    pub warnings: Vec<String>,
+    last_tick: f64,
+}
+
+fn buf(universes: &[u16]) -> Frames { universes.iter().map(|u| (*u, vec![0f32; 512])).collect() }
+
+impl Engine {
+    pub fn new(config: &Config, now: Clock, looks_state: Option<&Value>) -> Result<Engine, String> {
+        // Station profile: checked before anything runs.
+        let chk = crate::station::check(&config.raw);
+        if !chk.errors.is_empty() {
+            let n = chk.errors.len();
+            return Err(format!("Station file has {} problem{}:\n  {}", n, if n > 1 { "s" } else { "" }, chk.errors.join("\n  ")));
+        }
+        let mut e = Engine {
+            ctl: config.controller.clone(), now, output_role: "leader".into(), passive: false, looks_tag: String::new(),
+            spaces: IndexMap::new(), looks: IndexMap::new(), logs: vec![], changed: true, looks_dirty: false,
+            station: crate::station::station_of(&config.raw), panel: crate::station::resolve_panel(&config.raw), warnings: chk.warnings,
+            last_tick: 0.0,
+        };
+        for cfg in &config.spaces {
+            let saved: IndexMap<String, LookRec> = looks_state
+                .and_then(|v| v.get(&cfg.id))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            e.add_space(cfg.clone(), saved)?;
+        }
+        e.update_looks_tag();
+        e.last_tick = (e.now)();
+        Ok(e)
+    }
+
+    fn add_space(&mut self, cfg: SpaceCfg, saved: IndexMap<String, LookRec>) -> Result<(), String> {
+        let mut groups = IndexMap::new();
+        let mut universes: Vec<u16> = vec![];
+        for (g, def) in &cfg.groups {
+            // A group may name its own universe; otherwise it uses the space's "universe".
+            let uv = def.u.as_ref().or(cfg.universe.as_ref()).map(crate::util::to_num).unwrap_or(f64::NAN);
+            if !(uv.fract() == 0.0 && (1.0..=63999.0).contains(&uv)) {
+                return Err(format!("Space {}, group {}: no valid universe (set \"u\" on the group or \"universe\" on the space)", cfg.id, g));
+            }
+            let u = uv as u16;
+            groups.insert(g.clone(), Group { u, ch: parse_channels(&def.ch)? });
+            if !universes.contains(&u) { universes.push(u); }
+        }
+        let mut chases = IndexMap::new();
+        for (name, v) in &cfg.chases {
+            if v.get("steps").is_some() {
+                let d: ChaseDef = serde_json::from_value(v.clone()).map_err(|e| format!("Chase {}: {}", name, e))?;
+                chases.insert(name.clone(), d);
+            }
+        }
+        let now = (self.now)();
+        let s = Space {
+            id: cfg.id.clone(), groups, universes: universes.clone(), chases,
+            look: None, on_air: false, panic: false, linked_to: None,
+            cur: buf(&universes), from: buf(&universes), target: buf(&universes), fade_start: 0.0, fade_ms: 0.0, fading: false,
+            trims: cfg.trims.as_ref().map(|t| t.keys().map(|k| (k.clone(), 0.0)).collect()).unwrap_or_default(),
+            cct: cfg.cct.as_ref().map(|c| c.default),
+            sensor: cfg.sensor.as_ref().map(|sc| Sensor { floor: sc.floor.unwrap_or(0.0), ceiling: sc.ceiling.unwrap_or(100.0), ..Default::default() }),
+            last_activity: now, shutoff_warned: false, chase: None,
+            cfg,
+        };
+        let mut looks = IndexMap::new();
+        for (name, def) in &s.cfg.looks {
+            let rec = saved.get(name).cloned().unwrap_or_else(|| LookRec {
+                current: 1,
+                versions: vec![Version { v: 1, at: iso(now), by: "config".into(), note: "From config".into(), def: def.clone() }],
+            });
+            looks.insert(name.clone(), rec);
+        }
+        for (name, rec) in saved { if !looks.contains_key(&name) { looks.insert(name, rec); } }
+        self.looks.insert(s.id.clone(), looks);
+        self.spaces.insert(s.id.clone(), s);
+        Ok(())
+    }
+
+    // ---------- helpers ----------
+    pub fn now(&self) -> f64 { (self.now)() }
+    pub fn space(&self, id: &str) -> Result<&Space, String> { self.spaces.get(id).ok_or_else(|| format!("Unknown space: {}", id)) }
+    fn space_mut(&mut self, id: &str) -> &mut Space { self.spaces.get_mut(id).expect("space") }
+    pub fn look_def(&self, space: &str, name: &str) -> Option<&LookDef> {
+        let rec = self.looks.get(space)?.get(name)?;
+        rec.versions.iter().find(|v| v.v == rec.current).map(|v| &v.def)
+    }
+    pub fn chase_def(&self, space: &str, name: &str) -> Option<&ChaseDef> { self.spaces.get(space)?.chases.get(name) }
+    pub fn update_looks_tag(&mut self) {
+        // FNV-1a over the looks as JSON: only ever compared for equality.
+        let s = serde_json::to_string(&self.looks).unwrap_or_default();
+        let mut h: u32 = 0x811c9dc5;
+        for b in s.bytes() { h ^= b as u32; h = h.wrapping_mul(0x01000193); }
+        self.looks_tag = format!("{:08x}:{}", h, s.len());
+    }
+    pub fn log(&mut self, typ: &str, data: Value) -> Value {
+        let mut m = Map::new();
+        m.insert("t".into(), json!(iso(self.now())));
+        m.insert("type".into(), json!(typ));
+        if let Value::Object(d) = data { for (k, v) in d { m.insert(k, v); } }
+        let v = Value::Object(m);
+        self.logs.push(v.clone());
+        self.changed = true;
+        v
+    }
+    fn touch_space(&mut self, id: &str) { let now = self.now(); let s = self.space_mut(id); s.last_activity = now; s.shutoff_warned = false; }
+    fn allowed_on_air(source: &str) -> bool { SOURCES_ALLOWED_ON_AIR.contains(&source) }
+
+    // ---------- rendering a look to channel levels (0-255) ----------
+    fn render(&self, s: &Space, def: Option<&LookDef>, mods: bool) -> Frames {
+        let mut out = buf(&s.universes);
+        if let Some(d) = def { self.apply_def(s, d, &mut out, mods, true); }
+        out
+    }
+    /// Write a look (or one chase step) into out. Only the groups and channels it names are touched.
+    fn apply_def(&self, s: &Space, def: &LookDef, out: &mut Frames, mods: bool, cct: bool) -> bool {
+        let mut any = false;
+        for (g, pct) in &def.groups {
+            let Some(grp) = s.groups.get(g) else { continue };
+            let mult = if mods { s.trims.get(g).map(|t| (100.0 + t) / 100.0).unwrap_or(1.0) } else { 1.0 };
+            let v = (clamp(pct * mult, 0.0, 100.0) * 2.55) as f32;
+            if let Some(buf) = out.get_mut(&grp.u) { for c in &grp.ch { buf[*c as usize - 1] = v; } }
+            if *pct > 0.0 { any = true; }
+        }
+        if let Some(chs) = &def.channels {
+            for (key, pct) in chs {
+                let mut it = key.split('/');
+                let (Some(u), Some(c)) = (it.next().and_then(|x| x.parse::<u16>().ok()), it.next().and_then(|x| x.parse::<usize>().ok())) else { continue };
+                if let Some(buf) = out.get_mut(&u) { if (1..=512).contains(&c) { buf[c - 1] = (clamp(*pct, 0.0, 100.0) * 2.55) as f32; } }
+                if *pct > 0.0 { any = true; }
+            }
+        }
+        if mods && cct && any {
+            if let (Some(cc), Some(k)) = (&s.cfg.cct, s.cct) {
+                if let Some(grp) = s.groups.get(&cc.group) {
+                    let f = clamp((k - cc.min) / (cc.max - cc.min), 0.0, 1.0);
+                    if let Some(buf) = out.get_mut(&grp.u) { for c in &grp.ch { buf[*c as usize - 1] = (f * 255.0) as f32; } }
+                }
+            }
+        }
+        any
+    }
+    fn presets_by_level(&self, s: &Space) -> Vec<(String, LookDef)> {
+        let mut ps: Vec<(String, LookDef)> = s.cfg.presets.clone().unwrap_or_default().into_iter()
+            .filter_map(|n| self.look_def(&s.id, &n).cloned().map(|d| (n, d)))
+            .filter(|(_, d)| d.level.is_some()).collect();
+        ps.sort_by(|a, b| b.1.level.unwrap().partial_cmp(&a.1.level.unwrap()).unwrap_or(std::cmp::Ordering::Equal));
+        ps
+    }
+    fn is_intensity(s: &Space, u: u16, i: usize) -> bool {
+        match s.cfg.cct.as_ref().and_then(|c| s.groups.get(&c.group)) {
+            Some(g) => !(g.u == u && g.ch.contains(&((i + 1) as u16))),
+            None => true,
+        }
+    }
+    /// Rooftop: blend between the two presets that bracket the wanted level.
+    fn render_level(&self, s: &Space, level: f64) -> Frames {
+        let ps = self.presets_by_level(s);
+        if ps.is_empty() { return self.render(s, None, true); }
+        let (mut hi, mut lo) = (&ps[0], &ps[ps.len() - 1]);
+        for i in 0..ps.len() - 1 {
+            let (a, b) = (ps[i].1.level.unwrap(), ps[i + 1].1.level.unwrap());
+            if level <= a && level >= b { hi = &ps[i]; lo = &ps[i + 1]; break; }
+        }
+        let mut a = self.render(s, Some(&hi.1), true);
+        let mut b = self.render(s, Some(&lo.1), true);
+        let top = ps[0].1.level.unwrap();
+        let bottom = ps[ps.len() - 1].1.level.unwrap();
+        if level >= top {
+            let k = level / top;
+            for (u, arr) in a.iter_mut() { for i in 0..512 { if Self::is_intensity(s, *u, i) { arr[i] = ((arr[i] as f64) * k).min(255.0) as f32; } } }
+            return a;
+        }
+        if level <= bottom {
+            let k = level / bottom;
+            for (u, arr) in b.iter_mut() { for i in 0..512 { if Self::is_intensity(s, *u, i) { arr[i] = ((arr[i] as f64) * k) as f32; } } }
+            return b;
+        }
+        let (hl, ll) = (hi.1.level.unwrap(), lo.1.level.unwrap());
+        let t = if hl == ll { 1.0 } else { (level - ll) / (hl - ll) };
+        let mut out = buf(&s.universes);
+        for (u, o) in out.iter_mut() {
+            let (av, bv) = (&a[u], &b[u]);
+            for i in 0..512 { o[i] = (bv[i] as f64 + (av[i] as f64 - bv[i] as f64) * t) as f32; }
+        }
+        out
+    }
+    fn compute_target(&self, id: &str) -> Frames {
+        let s = &self.spaces[id];
+        if s.panic {
+            let w = self.look_def(id, "work").cloned().unwrap_or_default();
+            return self.render(s, Some(&w), false);
+        }
+        if let Some(c) = &s.chase {
+            // A chase step sits on top of the look that was up before: groups the step names are replaced,
+            // everything else (talent light, for instance) stays as the look had it.
+            let base = c.prev_look.as_deref().filter(|l| *l != "auto").and_then(|l| self.look_def(id, l));
+            let mut out = self.render(s, base, true);
+            if let Some(step) = s.chases.get(&c.name).and_then(|d| d.steps.get(c.step)) { self.apply_def(s, step, &mut out, true, false); }
+            return out;
+        }
+        if let Some(sen) = &s.sensor { if sen.auto { if let Some(l) = sen.level { return self.render_level(s, l); } } }
+        let def = s.look.as_deref().and_then(|l| self.look_def(id, l));
+        if let (Some(sen), Some(d)) = (&s.sensor, def) {
+            if let Some(level) = d.level { if sen.trim != 0.0 { return self.render_level(s, clamp(level + sen.trim, 0.0, 100.0)); } }
+        }
+        self.render(s, def, true)
+    }
+    fn retarget(&mut self, id: &str, fade_sec: Option<f64>) {
+        let tgt = self.compute_target(id);
+        let now = self.now();
+        let dflt = self.ctl.default_fade_sec.unwrap_or(3.0);
+        let s = self.space_mut(id);
+        for u in s.universes.clone() {
+            let cur = s.cur[&u].clone();
+            s.from.insert(u, cur);
+            s.target.insert(u, tgt.get(&u).cloned().unwrap_or_else(|| vec![0.0; 512]));
+        }
+        s.fade_start = now;
+        s.fade_ms = (fade_sec.unwrap_or(dflt) * 1000.0).max(0.0);
+        s.fading = true;
+        if s.fade_ms == 0.0 { Self::step(s, now); }
+        self.changed = true;
+    }
+    fn step(s: &mut Space, now: f64) -> bool {
+        if !s.fading { return false; }
+        let t = if s.fade_ms == 0.0 { 1.0 } else { clamp((now - s.fade_start) / s.fade_ms, 0.0, 1.0) };
+        for u in &s.universes {
+            let (a, b) = (&s.from[u], &s.target[u]);
+            let c = s.cur.get_mut(u).unwrap();
+            for i in 0..512 { c[i] = (a[i] as f64 + (b[i] as f64 - a[i] as f64) * t) as f32; }
+        }
+        if t >= 1.0 { s.fading = false; }
+        true
+    }
+
+    // ---------- actions ----------
+    pub fn fire(&mut self, id: &str, look: &str, o: &Opts, fade: Option<f64>) -> R { self.fire_inner(id, look, o, fade, false) }
+    fn fire_inner(&mut self, id: &str, look: &str, o: &Opts, fade: Option<f64>, linked: bool) -> R {
+        let name = self.space(id)?.cfg.name.clone();
+        let def = self.look_def(id, look).cloned().ok_or_else(|| format!("Unknown look \"{}\" for {}", look, name))?;
+        if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
+            self.log("refused", json!({"space": id, "look": look, "source": o.source, "by": o.by, "reason": "on-air lockout"}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Fire from the control room, or confirm the override.", name)}));
+        }
+        let stopped = {
+            let s = self.space_mut(id);
+            let stopped = s.chase.take().map(|c| c.name);
+            s.look = Some(look.into());
+            if let Some(sen) = s.sensor.as_mut() { sen.auto = false; }
+            stopped
+        };
+        self.touch_space(id);
+        self.retarget(id, Some(fade.or(def.fade).unwrap_or(self.ctl.default_fade_sec.unwrap_or(3.0))));
+        if let Some(ch) = stopped {
+            self.log("chase-stop", json!({"space": id, "chase": ch, "reason": format!("look {} fired", look), "source": o.source, "by": o.by}));
+        }
+        let version = self.looks[id][look].current;
+        let mut entry = json!({"space": id, "look": look, "source": o.source, "by": o.by, "version": version});
+        if o.override_ { entry["override"] = json!(true); }
+        if self.spaces[id].panic { entry["note"] = json!("work light still on: look will show on release"); }
+        self.log("fire", entry);
+        if !linked {
+            if let Some(l) = self.spaces[id].linked_to.clone() {
+                if self.spaces.contains_key(&l) && self.look_def(&l, look).is_some() { self.fire_inner(&l, look, o, fade, true)?; }
+            }
+        }
+        Ok(json!({"ok": true, "space": id, "look": look}))
+    }
+
+    fn targets(&self, target: &str) -> Result<Vec<String>, String> {
+        if target == "all" { Ok(self.spaces.keys().cloned().collect()) } else { self.space(target)?; Ok(vec![target.to_string()]) }
+    }
+    pub fn panic(&mut self, target: &str, o: &Opts) -> R {
+        let list = self.targets(target)?;
+        let mut stopped = vec![];
+        for id in &list {
+            let s = self.space_mut(id);
+            if let Some(c) = s.chase.take() { stopped.push(format!("{}:{}", id, c.name)); s.look = c.prev_look; }
+            s.panic = true;
+            self.touch_space(id);
+            self.retarget(id, Some(0.0));
+        }
+        let mut e = json!({"space": target, "by": o.by, "source": o.source});
+        if !stopped.is_empty() { e["chasesStopped"] = json!(stopped); }
+        self.log("panic", e);
+        Ok(json!({"ok": true}))
+    }
+    pub fn release(&mut self, target: &str, o: &Opts) -> R {
+        let list = self.targets(target)?;
+        let f = self.ctl.default_fade_sec.unwrap_or(3.0);
+        for id in &list {
+            if !self.spaces[id].panic { continue; }
+            self.space_mut(id).panic = false;
+            self.touch_space(id);
+            self.retarget(id, Some(f));
+        }
+        self.log("release", json!({"space": target, "by": o.by, "source": o.source}));
+        Ok(json!({"ok": true}))
+    }
+    pub fn set_on_air(&mut self, id: &str, on: bool, o: &Opts) -> R {
+        self.space(id)?;
+        self.space_mut(id).on_air = on;
+        self.touch_space(id);
+        self.log("onair", json!({"space": id, "on": on, "by": o.by, "source": o.source}));
+        Ok(json!({"ok": true, "onAir": on}))
+    }
+    pub fn set_link(&mut self, id: &str, other: Option<&str>, o: &Opts) -> R {
+        self.space(id)?;
+        if let Some(x) = other { self.space(x)?; }
+        self.space_mut(id).linked_to = other.map(String::from);
+        self.log("link", json!({"space": id, "linkedTo": other, "by": o.by}));
+        Ok(json!({"ok": true}))
+    }
+    pub fn set_trim(&mut self, id: &str, group: &str, value: f64, o: &Opts) -> R {
+        let name = self.space(id)?.cfg.name.clone();
+        if !self.spaces[id].trims.contains_key(group) { return Err(format!("{} has no trim \"{}\"", name, group)); }
+        let v = clamp(value, -50.0, 50.0);
+        if v.is_nan() { return Err("Trim must be a number".into()); }
+        self.space_mut(id).trims.insert(group.into(), v);
+        self.touch_space(id);
+        self.retarget(id, Some(0.3));
+        self.log("trim", json!({"space": id, "group": group, "value": num(v), "by": o.by}));
+        Ok(json!({"ok": true, "value": num(v)}))
+    }
+    pub fn set_cct(&mut self, id: &str, kelvin: f64, o: &Opts) -> R {
+        let s = self.space(id)?;
+        let Some(cc) = s.cfg.cct.clone() else { return Err(format!("{} has no color temperature control", s.cfg.name)) };
+        if kelvin.is_nan() { return Err("Kelvin must be a number".into()); }
+        let k = js_round(clamp(kelvin, cc.min, cc.max));
+        self.space_mut(id).cct = Some(k);
+        self.touch_space(id);
+        self.retarget(id, Some(1.0));
+        self.log("cct", json!({"space": id, "kelvin": num(k), "by": o.by}));
+        Ok(json!({"ok": true, "kelvin": num(k)}))
+    }
+    /// match every space that has CCT control to one target
+    pub fn set_cct_all(&mut self, kelvin: f64, o: &Opts) -> R {
+        let ids: Vec<String> = self.spaces.values().filter(|s| s.cfg.cct.is_some()).map(|s| s.id.clone()).collect();
+        for id in ids { self.set_cct(&id, kelvin, o)?; }
+        Ok(json!({"ok": true}))
+    }
+    pub fn touch(&mut self, id: &str, o: &Opts) -> R {
+        self.space(id)?;
+        self.touch_space(id);
+        self.log("keep-on", json!({"space": id, "by": o.by}));
+        Ok(json!({"ok": true}))
+    }
+
+    // ---------- chases (the "hits" bank) ----------
+    fn step_ms(step: &LookDef) -> f64 { ((step.fade.unwrap_or(0.0) + step.hold.unwrap_or(0.5)) * 1000.0).max(50.0) }
+
+    pub fn fire_chase(&mut self, id: &str, name: &str, o: &Opts, looped: Option<bool>) -> R {
+        let sname = self.space(id)?.cfg.name.clone();
+        let def = match self.chase_def(id, name) { Some(d) if !d.steps.is_empty() => d.clone(), _ => return Err(format!("Unknown chase \"{}\" for {}", name, sname)) };
+        if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
+            self.log("refused", json!({"space": id, "chase": name, "source": o.source, "by": o.by, "reason": "on-air lockout"}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Fire from the control room, or confirm the override.", sname)}));
+        }
+        if self.spaces[id].panic {
+            self.log("refused", json!({"space": id, "chase": name, "source": o.source, "by": o.by, "reason": "work light on"}));
+            return Ok(json!({"ok": false, "refused": "work light", "message": format!("{} has the work light on. Release it first.", sname)}));
+        }
+        let now = self.now();
+        let do_loop = looped.unwrap_or(def.looped);
+        let run = def.run_sec.unwrap_or(20.0);
+        let prev = {
+            let s = self.space_mut(id);
+            // a hit fired over a hit still returns to the look underneath
+            let prev = match &s.chase { Some(c) => c.prev_look.clone(), None => s.look.clone() };
+            s.chase = Some(Chase { name: name.into(), step: 0, step_at: now, started_at: now, ends_at: if do_loop { None } else { Some(now + run * 1000.0) },
+                looped: do_loop, prev_look: prev.clone(), source: o.source.clone(), by: o.by.clone() });
+            if let Some(sen) = s.sensor.as_mut() { sen.auto = false; }
+            prev
+        };
+        self.touch_space(id);
+        self.retarget(id, Some(def.steps[0].fade.unwrap_or(0.0)));
+        let mut e = json!({"space": id, "chase": name, "loop": do_loop, "runSec": if do_loop { Value::Null } else { num(run) }, "returnTo": prev, "source": o.source, "by": o.by});
+        if o.override_ { e["override"] = json!(true); }
+        self.log("chase", e);
+        Ok(json!({"ok": true, "space": id, "chase": name, "loop": do_loop}))
+    }
+
+    pub fn stop_chase(&mut self, id: &str, o: &Opts, reason: &str) -> R {
+        let sname = self.space(id)?.cfg.name.clone();
+        let Some(c) = self.spaces[id].chase.clone() else { return Ok(json!({"ok": true, "running": false})) };
+        if self.spaces[id].on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
+            self.log("refused", json!({"space": id, "chase": c.name, "action": "stop", "source": o.source, "by": o.by, "reason": "on-air lockout"}));
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air. Stop it from the control room, or confirm the override.", sname)}));
+        }
+        let rf = self.chase_def(id, &c.name).and_then(|d| d.return_fade_sec).unwrap_or(2.0);
+        { let s = self.space_mut(id); s.chase = None; s.look = c.prev_look.clone(); }
+        self.touch_space(id);
+        self.retarget(id, Some(rf));
+        self.log("chase-stop", json!({"space": id, "chase": c.name, "reason": reason, "returnTo": c.prev_look, "source": o.source, "by": o.by}));
+        Ok(json!({"ok": true, "running": false, "returnTo": c.prev_look}))
+    }
+
+    /// Advance a running chase. The timeline is fixed by the start time, so two copies stay in step.
+    fn advance_chase(&mut self, id: &str, now: f64) {
+        let Some(c) = self.spaces[id].chase.clone() else { return };
+        let Some(def) = self.chase_def(id, &c.name).cloned() else { self.space_mut(id).chase = None; return };
+        if !self.passive { if let Some(end) = c.ends_at { if now >= end {
+            let _ = self.stop_chase(id, &Opts::by("system", "chase timer"), "run time over");
+            return;
+        } } }
+        let (mut step, mut at, mut moved, mut guard) = (c.step, c.step_at, false, 0);
+        while now >= at + Self::step_ms(&def.steps[step]) && guard < 1000 {
+            at += Self::step_ms(&def.steps[step]);
+            step = (step + 1) % def.steps.len();
+            moved = true;
+            guard += 1;
+        }
+        if moved {
+            if let Some(ch) = self.space_mut(id).chase.as_mut() { ch.step = step; ch.step_at = at; }
+            // the step's fade starts at its place on the timeline, not at whichever tick noticed it
+            self.retarget(id, Some(def.steps[step].fade.unwrap_or(0.0)));
+            let s = self.space_mut(id);
+            s.fade_start = now.min(at);
+            Self::step(s, now);
+        }
+    }
+
+    // ---------- rooftop sensor ----------
+    pub fn sensor_reading(&mut self, id: &str, lux: f64) -> R {
+        let s = self.space(id)?;
+        if s.sensor.is_none() { return Err(format!("{} has no light sensor", s.cfg.name)); }
+        if lux.is_nan() { return Err("Lux must be a number".into()); }
+        let sen = self.space_mut(id).sensor.as_mut().unwrap();
+        sen.lux = Some(lux.max(0.0));
+        if sen.smooth.is_none() { sen.smooth = sen.lux; }
+        Ok(json!({"ok": true}))
+    }
+    pub fn set_sensor_mode(&mut self, id: &str, m: &SensorMode, o: &Opts) -> R {
+        let s = self.space(id)?;
+        if s.sensor.is_none() { return Err(format!("{} has no light sensor", s.cfg.name)); }
+        if m.auto.is_some() && s.on_air && !Self::allowed_on_air(&o.source) && !o.override_ {
+            return Ok(json!({"ok": false, "refused": "on-air lockout", "message": format!("{} is on air.", s.cfg.name)}));
+        }
+        {
+            let s = self.space_mut(id);
+            let sen = s.sensor.as_mut().unwrap();
+            if let Some(a) = m.auto { sen.auto = a; }
+            if let Some(h) = m.hold { sen.hold = h; }
+            if let Some(t) = m.trim { if !t.is_nan() { sen.trim = clamp(t, -30.0, 30.0); } }
+            if let Some(f) = m.floor { if !f.is_nan() { sen.floor = clamp(f, 0.0, 100.0); } }
+            if let Some(c) = m.ceiling { if !c.is_nan() { sen.ceiling = clamp(c, 0.0, 100.0); } }
+            if m.auto == Some(true) { s.look = Some("auto".into()); }
+        }
+        self.touch_space(id);
+        self.update_sensor_level(id, true);
+        { let sen = self.space_mut(id).sensor.as_mut().unwrap(); sen.applied = sen.level; }
+        self.retarget(id, Some(1.0));
+        let sen = self.spaces[id].sensor.clone().unwrap();
+        self.log("sensor", json!({"space": id, "auto": sen.auto, "hold": sen.hold, "trim": num(sen.trim), "floor": num(sen.floor), "ceiling": num(sen.ceiling), "by": o.by}));
+        Ok(json!({"ok": true}))
+    }
+    fn update_sensor_level(&mut self, id: &str, force: bool) -> bool {
+        let curve = match &self.spaces[id].cfg.sensor { Some(c) => c.curve.clone(), None => return false };
+        let sen = self.space_mut(id).sensor.as_mut().unwrap();
+        let Some(smooth) = sen.smooth else { return false };
+        if sen.hold && !force && sen.level.is_some() { return false; }
+        let base = lux_to_level(&curve, smooth);
+        sen.level = Some(clamp(clamp(base + sen.trim, sen.floor, sen.ceiling), 0.0, 100.0));
+        true
+    }
+
+    // ---------- versioned looks ----------
+    pub fn save_look(&mut self, id: &str, name: &str, def: &LookDef, by: &str, note: &str) -> R {
+        self.space(id)?;
+        if name.is_empty() || name.len() > 32 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') {
+            return Err("Look names are letters, numbers, - and _ (32 max)".into());
+        }
+        let prev = self.looks[id].get(name).filter(|r| r.current > 0).and_then(|_| self.look_def(id, name)).cloned();
+        let now = self.now();
+        let clean = LookDef {
+            label: Some(def.label.clone().or(prev.as_ref().and_then(|p| p.label.clone())).unwrap_or_else(|| name.into())),
+            fade: Some(def.fade.or(prev.as_ref().and_then(|p| p.fade)).unwrap_or(3.0)),
+            level: def.level.or(prev.as_ref().and_then(|p| p.level)),
+            groups: def.groups.clone(),
+            channels: def.channels.clone(),
+            hold: None,
+        };
+        let rec = self.looks.get_mut(id).unwrap().entry(name.to_string()).or_insert(LookRec { current: 0, versions: vec![] });
+        let v = rec.versions.last().map(|x| x.v).unwrap_or(0) + 1;
+        rec.versions.push(Version { v, at: iso(now), by: by.into(), note: note.into(), def: clean });
+        rec.current = v;
+        self.update_looks_tag();
+        self.looks_dirty = true;
+        self.log("save", json!({"space": id, "look": name, "version": v, "by": by, "note": note}));
+        if self.spaces[id].look.as_deref() == Some(name) { self.retarget(id, Some(1.0)); }
+        Ok(json!({"ok": true, "version": v}))
+    }
+    /// Save what the space is putting out right now as a look (channel levels)
+    pub fn save_current_as_look(&mut self, id: &str, name: &str, label: Option<&str>, by: &str, note: &str) -> R {
+        let s = self.space(id)?;
+        let mut channels = IndexMap::new();
+        for u in &s.universes { for (i, v) in s.cur[u].iter().enumerate() { if *v > 0.5 { channels.insert(format!("{}/{}", u, i + 1), round1(*v as f64 / 2.55)); } } }
+        let def = LookDef { label: Some(label.unwrap_or(name).into()), channels: Some(channels), ..Default::default() };
+        self.save_look(id, name, &def, by, note)
+    }
+    /// Capture from another console (e.g. Eos) via sACN frames {universe: [u8; 512]}
+    pub fn capture_look(&mut self, id: &str, name: &str, frames: &BTreeMap<u16, Vec<u8>>, label: Option<&str>, by: &str, note: Option<&str>) -> R {
+        let s = self.space(id)?;
+        let mut channels = IndexMap::new();
+        let mut n = 0;
+        for u in &s.universes {
+            let Some(f) = frames.get(u) else { continue };
+            n += 1;
+            for (i, v) in f.iter().enumerate().take(512) { if *v > 0 { channels.insert(format!("{}/{}", u, i + 1), round1(*v as f64 / 2.55)); } }
+        }
+        if n == 0 {
+            let us: Vec<String> = s.universes.iter().map(|u| u.to_string()).collect();
+            return Err(format!("No sACN seen yet on universe {}", us.join(", ")));
+        }
+        let def = LookDef { label: Some(label.unwrap_or(name).into()), channels: Some(channels), ..Default::default() };
+        self.save_look(id, name, &def, by, note.unwrap_or("Captured from sACN"))
+    }
+    pub fn rollback(&mut self, id: &str, name: &str, version: f64, by: &str) -> R {
+        let rec = self.looks.get(id).and_then(|l| l.get(name)).ok_or_else(|| format!("Unknown look {}", name))?;
+        let old = rec.versions.iter().find(|v| v.v as f64 == version).cloned().ok_or_else(|| format!("No version {} of {}", version, name))?;
+        self.save_look(id, name, &old.def, by, &format!("Rollback to v{}", old.v))
+    }
+    pub fn history(&self, id: &str, name: &str) -> Option<Value> {
+        let rec = self.looks.get(id)?.get(name)?;
+        Some(json!({"current": rec.current, "versions": rec.versions.iter().map(|v| json!({"v": v.v, "at": v.at, "by": v.by, "note": v.note})).collect::<Vec<_>>()}))
+    }
+
+    // ---------- time ----------
+    pub fn tick(&mut self) -> bool {
+        let now = self.now();
+        let dt = ((now - self.last_tick) / 1000.0).max(0.0);
+        self.last_tick = now;
+        let mut changed = false;
+        let warn_ms = self.ctl.shutoff_warn_min.unwrap_or(5.0) * 60000.0;
+        let ids: Vec<String> = self.spaces.keys().cloned().collect();
+        for id in &ids {
+            self.advance_chase(id, now);
+            if self.passive { if Self::step(self.space_mut(id), now) { changed = true; } continue; }
+            // sensor smoothing (exponential, ~smoothingSec time constant)
+            let (has_lux, tc, fade) = {
+                let s = &self.spaces[id];
+                (s.sensor.as_ref().map(|x| x.lux.is_some()).unwrap_or(false),
+                 s.cfg.sensor.as_ref().and_then(|c| c.smoothing_sec).unwrap_or(60.0),
+                 s.cfg.sensor.as_ref().and_then(|c| c.fade_sec).unwrap_or(3.0))
+            };
+            if has_lux {
+                let (auto, panic) = {
+                    let s = self.space_mut(id);
+                    let p = s.panic;
+                    let sen = s.sensor.as_mut().unwrap();
+                    let lux = sen.lux.unwrap();
+                    let sm = sen.smooth.unwrap_or(lux);
+                    sen.smooth = Some(sm + (lux - sm) * (1.0 - (-dt / tc).exp()));
+                    (sen.auto, p)
+                };
+                if auto && !panic && self.update_sensor_level(id, false) {
+                    let sen = self.spaces[id].sensor.clone().unwrap();
+                    if sen.applied.is_none() || (sen.level.unwrap() - sen.applied.unwrap()).abs() >= 0.5 {
+                        self.space_mut(id).sensor.as_mut().unwrap().applied = sen.level;
+                        self.retarget(id, Some(fade));
+                    }
+                }
+            }
+            // timed shutoff
+            let s = &self.spaces[id];
+            let min = s.cfg.idle_shutoff_min.unwrap_or(0.0);
+            if min > 0.0 && s.look.is_some() && s.look.as_deref() != Some("off") && !s.on_air && !s.panic && s.chase.is_none() {
+                let idle = now - s.last_activity;
+                if !s.shutoff_warned && idle >= min * 60000.0 - warn_ms {
+                    self.space_mut(id).shutoff_warned = true;
+                    let in_min = js_round(((min * 60000.0 - idle) / 60000.0).max(0.0));
+                    self.log("shutoff-warning", json!({"space": id, "inMin": num(in_min)}));
+                }
+                if idle >= min * 60000.0 {
+                    let _ = self.fire(id, "off", &Opts::by("shutoff", "timer"), None);
+                    self.log("shutoff", json!({"space": id, "afterMin": num(min)}));
+                }
+            }
+            if Self::step(self.space_mut(id), now) { changed = true; }
+        }
+        changed
+    }
+
+    // ---------- redundancy: whole-state snapshot for the peer ----------
+    // Levels are sent sparse (non-zero channels only) with the fade's remaining time, so a follower
+    // that imports it tracks the leader's output exactly, mid-fade included.
+    pub fn export_state(&self, with_looks: bool) -> Value {
+        let now = self.now();
+        let sparse = |f: &Frames| -> Value {
+            let mut o = Map::new();
+            for (u, a) in f {
+                let mut m = Map::new();
+                for (i, v) in a.iter().enumerate() { if *v > 0.001 { m.insert(i.to_string(), num(((*v as f64) * 100.0).round() / 100.0)); } }
+                o.insert(u.to_string(), Value::Object(m));
+            }
+            Value::Object(o)
+        };
+        let mut spaces = Map::new();
+        for s in self.spaces.values() {
+            let remain = if s.fading { (s.fade_start + s.fade_ms - now).max(0.0) } else { 0.0 };
+            spaces.insert(s.id.clone(), json!({
+                "look": s.look, "onAir": s.on_air, "panic": s.panic, "linkedTo": s.linked_to,
+                "trims": s.trims.iter().map(|(k, v)| (k.clone(), num(*v))).collect::<Map<_, _>>(),
+                "cct": s.cct.map(num), "sensor": s.sensor.as_ref().map(|x| serde_json::to_value(x).unwrap()),
+                "idleMs": num(now - s.last_activity), "shutoffWarned": s.shutoff_warned,
+                "fadeRemainingMs": num(remain), "cur": sparse(&s.cur), "target": sparse(&s.target),
+                "chase": s.chase.as_ref().map(|c| json!({
+                    "name": c.name, "step": c.step, "stepElapsedMs": num(now - c.step_at), "runElapsedMs": num(now - c.started_at),
+                    "remainingMs": c.ends_at.map(|e| num((e - now).max(0.0))), "loop": c.looped, "prevLook": c.prev_look, "source": c.source, "by": c.by,
+                })),
+            }));
+        }
+        let mut out = json!({"looksTag": self.looks_tag, "spaces": spaces});
+        if with_looks { out["looks"] = serde_json::to_value(&self.looks).unwrap(); }
+        out
+    }
+
+    pub fn import_state(&mut self, snap: &Value, resume_fades: bool) {
+        let now = self.now();
+        if let Some(l) = snap.get("looks") {
+            if let Ok(looks) = serde_json::from_value::<Looks>(l.clone()) { self.looks = looks; self.update_looks_tag(); }
+        }
+        let Some(spaces) = snap.get("spaces").and_then(|v| v.as_object()) else { return };
+        for (id, x) in spaces {
+            if !self.spaces.contains_key(id) { continue; }
+            let chase = x.get("chase").filter(|c| c.is_object()).and_then(|c| {
+                let name = c.get("name")?.as_str()?.to_string();
+                self.chase_def(id, &name)?;
+                let f = |k: &str| c.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                Some(Chase {
+                    name, step: f("step") as usize, step_at: now - f("stepElapsedMs"), started_at: now - f("runElapsedMs"),
+                    ends_at: c.get("remainingMs").and_then(|v| v.as_f64()).map(|r| now + r), looped: c.get("loop").and_then(|v| v.as_bool()).unwrap_or(false),
+                    prev_look: c.get("prevLook").and_then(|v| v.as_str()).map(String::from),
+                    source: c.get("source").and_then(|v| v.as_str()).unwrap_or("").into(), by: c.get("by").and_then(|v| v.as_str()).unwrap_or("").into(),
+                })
+            });
+            let s = self.spaces.get_mut(id).unwrap();
+            s.look = x.get("look").and_then(|v| v.as_str()).map(String::from);
+            s.on_air = x.get("onAir").and_then(|v| v.as_bool()).unwrap_or(false);
+            s.panic = x.get("panic").and_then(|v| v.as_bool()).unwrap_or(false);
+            s.linked_to = x.get("linkedTo").and_then(|v| v.as_str()).map(String::from);
+            if let Some(t) = x.get("trims").and_then(|v| v.as_object()) {
+                for (g, v) in t { if s.trims.contains_key(g) { if let Some(f) = v.as_f64() { s.trims.insert(g.clone(), f); } } }
+            }
+            if s.cfg.cct.is_some() { if let Some(k) = x.get("cct").and_then(|v| v.as_f64()) { s.cct = Some(k); } }
+            if let (Some(sen), Some(xs)) = (s.sensor.as_mut(), x.get("sensor").filter(|v| v.is_object())) {
+                if let Ok(ns) = serde_json::from_value::<Sensor>(xs.clone()) { *sen = ns; }
+            }
+            s.last_activity = now - x.get("idleMs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            s.shutoff_warned = x.get("shutoffWarned").and_then(|v| v.as_bool()).unwrap_or(false);
+            s.chase = chase;
+            let fill = |dst: &mut Frames, src: Option<&Value>, universes: &[u16]| {
+                for u in universes {
+                    let a = dst.get_mut(u).unwrap();
+                    a.iter_mut().for_each(|v| *v = 0.0);
+                    if let Some(m) = src.and_then(|v| v.get(u.to_string())).and_then(|v| v.as_object()) {
+                        for (i, v) in m { if let (Ok(i), Some(v)) = (i.parse::<usize>(), v.as_f64()) { if i < 512 { a[i] = v as f32; } } }
+                    }
+                }
+            };
+            let us = s.universes.clone();
+            fill(&mut s.cur, x.get("cur"), &us);
+            fill(&mut s.target, x.get("target"), &us);
+            for u in &us { let c = s.cur[u].clone(); s.from.insert(*u, c); }
+            let remain = if resume_fades { x.get("fadeRemainingMs").and_then(|v| v.as_f64()).unwrap_or(0.0) } else { 0.0 };
+            s.fade_start = now; s.fade_ms = remain; s.fading = remain > 0.0;
+            if !s.fading { for u in &us { let t = s.target[u].clone(); s.cur.insert(*u, t); } }
+        }
+        self.changed = true;
+    }
+
+    // ---------- output ----------
+    /// Universe -> data and priority. Spaces sharing a universe merge highest-takes-precedence.
+    pub fn outputs(&self) -> BTreeMap<u16, OutUniverse> {
+        let mut out: BTreeMap<u16, OutUniverse> = BTreeMap::new();
+        if self.output_role == "syncing" { return out; }
+        let follower = self.output_role == "follower";
+        let panic_pri = self.ctl.sacn.panic_priority.unwrap_or(200);
+        let backup = self.ctl.sacn.backup_priority.unwrap_or(140);
+        for s in self.spaces.values() {
+            let pri = if follower { if s.panic { panic_pri.saturating_sub(10) } else { backup } } else if s.panic { panic_pri } else { s.cfg.priority.unwrap_or(150) };
+            for u in &s.universes {
+                let o = out.entry(*u).or_insert(OutUniverse { data: [0; 512], priority: 0 });
+                let c = &s.cur[u];
+                for i in 0..512 { let v = js_round(c[i] as f64).clamp(0.0, 255.0) as u8; if v > o.data[i] { o.data[i] = v; } }
+                o.priority = o.priority.max(pri);
+            }
+        }
+        out
+    }
+
+    /// Group levels in percent for each space: what a visualizer needs.
+    pub fn group_levels(&self) -> Map<String, Value> {
+        let mut out = Map::new();
+        for s in self.spaces.values() {
+            let mut groups = Map::new();
+            let (mut sum, mut n) = (0.0, 0.0);
+            let cct_group = s.cfg.cct.as_ref().map(|c| c.group.as_str());
+            for (g, grp) in &s.groups {
+                let tot: f64 = grp.ch.iter().map(|c| s.cur[&grp.u][*c as usize - 1] as f64).sum();
+                let pct = if grp.ch.is_empty() { 0.0 } else { round1(tot / grp.ch.len() as f64 / 2.55) };
+                groups.insert(g.clone(), num(pct));
+                if Some(g.as_str()) != cct_group && g != "work" { sum += pct; n += 1.0; }
+            }
+            out.insert(s.id.clone(), json!({"master": num(if n > 0.0 { round1(sum / n) } else { 0.0 }), "groups": groups, "cct": s.cct.map(num), "work": s.panic}));
+        }
+        out
+    }
+
+    pub fn state(&self) -> Value {
+        let now = self.now();
+        let spaces: Vec<Value> = self.spaces.values().map(|s| {
+            let min = s.cfg.idle_shutoff_min.unwrap_or(0.0);
+            let remain = if min > 0.0 && s.look.is_some() && s.look.as_deref() != Some("off") && !s.on_air && !s.panic {
+                num(js_round(((min * 60000.0 - (now - s.last_activity)) / 1000.0).max(0.0)))
+            } else { Value::Null };
+            let def = s.look.as_deref().filter(|l| *l != "auto").and_then(|l| self.look_def(&s.id, l));
+            let chase_label = |n: &str| s.chases.get(n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.to_string());
+            let look_label = if let Some(c) = &s.chase { json!(format!("Hit: {}", chase_label(&c.name))) }
+                else if s.look.as_deref() == Some("auto") { json!("Auto (sensor)") }
+                else { def.and_then(|d| d.label.clone()).map(Value::from).unwrap_or(Value::Null) };
+            json!({
+                "id": s.id, "name": s.cfg.name, "kind": s.cfg.kind, "look": s.look, "groups": s.groups.keys().collect::<Vec<_>>(), "lookLabel": look_label,
+                "onAir": s.on_air, "panic": s.panic, "linkedTo": s.linked_to,
+                "fading": s.fading, "fadeProgress": num(if s.fading && s.fade_ms > 0.0 { round1(((now - s.fade_start) / s.fade_ms).min(1.0)) } else { 1.0 }),
+                "trims": s.cfg.trims.as_ref().map(|t| t.iter().map(|(g, label)| (g.clone(), json!({"label": label, "value": num(s.trims[g])}))).collect::<Map<_, _>>()),
+                "cct": s.cfg.cct.as_ref().map(|c| json!({"kelvin": s.cct.map(num), "min": num(c.min), "max": num(c.max)})),
+                "sensor": s.sensor.as_ref().map(|x| json!({"auto": x.auto, "lux": x.lux.map(num), "smooth": x.smooth.map(|v| num(round1(v))), "level": x.level.map(|v| num(round1(v))),
+                    "hold": x.hold, "trim": num(x.trim), "floor": num(x.floor), "ceiling": num(x.ceiling)})),
+                "shutoff": if min > 0.0 { json!({"afterMin": num(min), "remainingSec": remain, "warning": s.shutoff_warned}) } else { Value::Null },
+                "dayparts": s.cfg.dayparts, "specials": s.cfg.specials, "presets": s.cfg.presets,
+                "hits": s.cfg.hits.as_ref().map(|h| h.iter().filter_map(|n| s.chases.get(n).map(|d| json!({
+                    "name": n, "label": d.label.clone().unwrap_or_else(|| n.clone()), "loop": d.looped,
+                    "runSec": if d.looped { Value::Null } else { num(d.run_sec.unwrap_or(20.0)) }, "steps": d.steps.len()}))).collect::<Vec<_>>()),
+                "chase": s.chase.as_ref().map(|c| json!({"name": c.name, "label": chase_label(&c.name), "step": c.step + 1,
+                    "steps": s.chases.get(&c.name).map(|d| d.steps.len()).unwrap_or(0), "loop": c.looped,
+                    "remainingSec": c.ends_at.map(|e| num(js_round(((e - now) / 1000.0).max(0.0)))), "returnTo": c.prev_look})),
+                "looks": self.looks[&s.id].iter().map(|(name, rec)| json!({"name": name,
+                    "label": self.look_def(&s.id, name).and_then(|d| d.label.clone()).unwrap_or_else(|| name.clone()),
+                    "version": rec.current, "versions": rec.versions.len()})).collect::<Vec<_>>(),
+            })
+        }).collect();
+        json!({"controller": self.ctl.name, "station": {"id": self.station.0, "name": self.station.1}, "panel": self.panel,
+            "role": self.output_role, "time": iso(now), "spaces": spaces})
+    }
+}
