@@ -8,6 +8,9 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8');
 const strip = s => s.replace(/^import .*$/gm, '').replace(/^export (class|function|const) /gm, '$1 ');
+// The fixture profile library (config/fixtures), as the controller loads it, for the demo's Patch screen.
+const { loadProfileLibrary } = await import('../src/profiles.js');
+const library = loadProfileLibrary(path.join(ROOT, 'config/fixtures'));
 
 // One page per station file: dist/demo-<station>.html, and dist/demo.html for KGO.
 // node tools/build-demo.js            builds every station in config/stations
@@ -21,9 +24,10 @@ for (const id of stations) {
   const html = read('public/legacy.html');
   const js = [
     '// ---- station.js ----', strip(read('src/station.js')),
+    '// ---- rig.js ----', strip(read('src/rig.js')),
     '// ---- engine.js ----', strip(read('src/engine.js')),
     '// ---- demo-backend.js ----', strip(read('public/demo-backend.js')),
-    `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)});`,
+    `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)}, ${JSON.stringify(library)});`,
     'window.LX_BACKEND.demo = true;',
     '// ---- app.js ----', read('public/app.js'),
   ].join('\n');
@@ -40,22 +44,24 @@ for (const id of stations) {
 
 // Panel v2: dist/demo-<station>.html is the Studio control page (TILES view, with the RUNDOWN and STREAM DECK views
 // one tap away). The other files open the same page on one view or on an Edit Levels layout, for side-by-side looks.
-const V2 = ['v2/deckmap.js', 'v2/core.js', 'v2/design-touch.js', 'v2/design-rundown.js', 'v2/design-deck.js'];
+const V2 = ['v2/deckmap.js', 'v2/core.js', 'v2/setup.js', 'v2/design-touch.js', 'v2/design-rundown.js', 'v2/design-deck.js'];
 const VARIANTS = [
   ['', '', 'Studio'],
   ['-rundown', ' data-view="rundown"', 'Studio, rundown view'],
   ['-deck', ' data-view="deck"', 'Studio, Stream Deck view'],
-  ['-edit-a', ' data-start="edit" data-edit="faders"', 'Edit Levels A, faders'],
-  ['-edit-b', ' data-start="edit" data-edit="rows"', 'Edit Levels B, rows'],
-  ['-edit-c', ' data-start="edit" data-edit="grid"', 'Edit Levels C, grid'],
+  // Edit and Setup are programmer screens: these pages open in programmer mode (the demo needs no key).
+  ['-edit-a', ' data-start="edit" data-edit="faders" data-mode="programmer"', 'Edit Levels A, faders'],
+  ['-edit-b', ' data-start="edit" data-edit="rows" data-mode="programmer"', 'Edit Levels B, rows'],
+  ['-edit-c', ' data-start="edit" data-edit="grid" data-mode="programmer"', 'Edit Levels C, grid'],
+  ['-setup', ' data-start="patch" data-mode="programmer"', 'Setup (programmer)'],
 ];
 for (const id of stations) {
   const config = JSON.parse(read(`config/stations/${id}.json`));
   const title = config.panel?.title || config.controller?.name || 'KGOLX';
   const js = [
     read('public/v2/deckmap.js'),
-    strip(read('src/station.js')), strip(read('src/engine.js')), strip(read('public/demo-backend.js')),
-    `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)});`,
+    strip(read('src/station.js')), strip(read('src/rig.js')), strip(read('src/engine.js')), strip(read('public/demo-backend.js')),
+    `window.LX_BACKEND = createDemoBackend(${JSON.stringify(config)}, ${JSON.stringify(library)});`,
     'window.LX_BACKEND.demo = true;',
     ...V2.slice(1).map(f => read(`public/${f}`)),
   ].join('\n').replace(/<\/script/gi, '<\\/script');

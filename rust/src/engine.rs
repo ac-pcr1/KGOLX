@@ -125,6 +125,10 @@ pub struct Space {
     pub stack: Vec<String>,
     /// on-air edit lock: look name -> version still on output until the look is fired again
     pub held: IndexMap<String, u32>,
+    /// fixtures, profiles and palettes (station file, or rig.json once edited on the Node build's Setup screens)
+    pub rig: crate::rig::Rig,
+    /// each group's fixtures (indexes into rig.fixtures), for palette references
+    pub group_fx: std::collections::HashMap<String, Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -172,6 +176,13 @@ pub struct Engine {
     /// shared rundown: None rows = the Studio's dayparts
     pub rundown_rows: Option<Vec<(String, String)>>,
     pub rundown_next: usize,
+    /// rig edits made on the Node build's Setup screens ({space: {fixtures, fixtureTypes, groups, palettes, at, by}}),
+    /// kept and passed on to the peer copy as the Node build does; empty = every space as its station file
+    pub rig_state: Map<String, Value>,
+    /// each space's station-file entry, to go back to when an edit is reset
+    pub station_rig: std::collections::HashMap<String, Value>,
+    /// rig_state changed and should be written to rig.json
+    pub rig_dirty: bool,
     last_tick: f64,
 }
 
@@ -190,6 +201,7 @@ impl Engine {
             spaces: IndexMap::new(), looks: IndexMap::new(), logs: vec![], changed: true, looks_dirty: false,
             station: crate::station::station_of(&config.raw), panel: crate::station::resolve_panel(&config.raw), warnings: chk.warnings,
             rundown_rows: None, rundown_next: 0,
+            rig_state: Map::new(), station_rig: std::collections::HashMap::new(), rig_dirty: false,
             last_tick: 0.0,
         };
         for cfg in &config.spaces {
@@ -197,14 +209,16 @@ impl Engine {
                 .and_then(|v| v.get(&cfg.id))
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
-            e.add_space(cfg.clone(), saved)?;
+            let raw = config.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(cfg.id))).cloned().unwrap_or(json!({}));
+            e.add_space(cfg.clone(), saved, &raw)?;
+            e.station_rig.insert(cfg.id.clone(), raw);
         }
         e.update_looks_tag();
         e.last_tick = (e.now)();
         Ok(e)
     }
 
-    fn add_space(&mut self, cfg: SpaceCfg, saved: IndexMap<String, LookRec>) -> Result<(), String> {
+    fn add_space(&mut self, cfg: SpaceCfg, saved: IndexMap<String, LookRec>, raw: &Value) -> Result<(), String> {
         let mut groups = IndexMap::new();
         let mut universes: Vec<u16> = vec![];
         for (g, def) in &cfg.groups {
@@ -225,6 +239,8 @@ impl Engine {
             }
         }
         let now = (self.now)();
+        let rig = crate::rig::Rig::from_value(raw);
+        let group_fx = groups.iter().map(|(g, d): (&String, &Group)| (g.clone(), rig.group_fixtures(d.u, &d.ch))).collect();
         let s = Space {
             id: cfg.id.clone(), groups, universes: universes.clone(), chases,
             look: None, on_air: false, panic: false, linked_to: None,
@@ -233,6 +249,7 @@ impl Engine {
             cct: cfg.cct.as_ref().map(|c| c.default),
             sensor: cfg.sensor.as_ref().map(|sc| Sensor { floor: sc.floor.unwrap_or(0.0), ceiling: sc.ceiling.unwrap_or(100.0), ..Default::default() }),
             last_activity: now, shutoff_warned: false, chase: None, preview: None, stack: vec![], held: IndexMap::new(),
+            rig, group_fx,
             cfg,
         };
         let mut looks = IndexMap::new();
@@ -267,7 +284,8 @@ impl Engine {
     pub fn chase_def(&self, space: &str, name: &str) -> Option<&ChaseDef> { self.spaces.get(space)?.chases.get(name) }
     pub fn update_looks_tag(&mut self) {
         // FNV-1a over the looks as JSON: only ever compared for equality.
-        let s = serde_json::to_string(&self.looks).unwrap_or_default();
+        let mut s = serde_json::to_string(&self.looks).unwrap_or_default();
+        if !self.rig_state.is_empty() { s += &serde_json::to_string(&self.rig_state).unwrap_or_default(); }
         let mut h: u32 = 0x811c9dc5;
         for b in s.bytes() { h ^= b as u32; h = h.wrapping_mul(0x01000193); }
         self.looks_tag = format!("{:08x}:{}", h, s.len());
@@ -309,6 +327,7 @@ impl Engine {
                 if *pct > 0.0 { any = true; }
             }
         }
+        if let Some(refs) = &def.palettes { if s.rig.apply_refs(refs, &s.group_fx, out) { any = true; } }
         if mods && cct && any {
             if let (Some(cc), Some(k)) = (&s.cfg.cct, s.cct) {
                 if let Some(grp) = s.groups.get(&cc.group) {
@@ -740,6 +759,7 @@ impl Engine {
             base: def.base.or(prev.as_ref().and_then(|p| p.base)),
             then: def.then.clone().or(prev.as_ref().and_then(|p| p.then.clone())),
             work_lights: def.work_lights.or(prev.as_ref().and_then(|p| p.work_lights)),
+            palettes: def.palettes.clone().filter(|p| p.as_object().map(|o| !o.is_empty()).unwrap_or(false)),
         };
         let rec = self.looks.get_mut(id).unwrap().entry(name.to_string()).or_insert(LookRec { current: 0, versions: vec![] });
         let v = rec.versions.last().map(|x| x.v).unwrap_or(0) + 1;
@@ -823,7 +843,7 @@ impl Engine {
         let was = self.spaces[id].preview.is_some();
         {
             let s = self.space_mut(id);
-            s.preview = def.map(|d| LookDef { groups: d.groups.clone(), channels: d.channels.clone(), ..Default::default() });
+            s.preview = def.map(|d| LookDef { groups: d.groups.clone(), channels: d.channels.clone(), palettes: d.palettes.clone(), work_lights: d.work_lights, ..Default::default() });
             if def.is_some() { if let Some(c) = s.chase.take() { s.look = c.prev_look; } }
         }
         self.touch_space(id);
@@ -924,12 +944,16 @@ impl Engine {
         }
         let mut out = json!({"looksTag": self.looks_tag, "spaces": spaces, "rundown": {
             "rows": self.rundown_rows.as_ref().map(|r| r.iter().map(|(s, l)| json!({"space": s, "look": l})).collect::<Vec<_>>()), "next": self.rundown_next}});
-        if with_looks { out["looks"] = serde_json::to_value(&self.looks).unwrap(); }
+        if with_looks { out["looks"] = serde_json::to_value(&self.looks).unwrap(); out["rig"] = Value::Object(self.rig_state.clone()); }
         out
     }
 
     pub fn import_state(&mut self, snap: &Value, resume_fades: bool) {
         let now = self.now();
+        if let Some(r) = snap.get("rig").and_then(|v| v.as_object()) {
+            // the leader's rig edits come with its looks
+            if *r != self.rig_state { self.load_rig(&Value::Object(r.clone())); self.rig_dirty = true; }
+        }
         if let Some(l) = snap.get("looks") {
             if let Ok(looks) = serde_json::from_value::<Looks>(l.clone()) { self.looks = looks; self.update_looks_tag(); }
         }
@@ -1128,5 +1152,23 @@ impl Engine {
         if r.get("ok").and_then(|v| v.as_bool()) == Some(true) { self.rundown_next = (i as usize + 1) % rows.len(); self.changed = true; }
         r["row"] = json!(i + 1); r["next"] = json!(self.rundown_next + 1);
         Ok(r)
+    }
+}
+
+impl Engine {
+    /// Take the rig edits (rig.json, or the leader's): each space named uses its edited patch and palettes, the
+    /// others go back to the station file. Groups stay as the station file has them in this build.
+    pub fn load_rig(&mut self, v: &Value) {
+        self.rig_state = v.as_object().cloned().unwrap_or_default();
+        let ids: Vec<String> = self.spaces.keys().cloned().collect();
+        for id in ids {
+            let src = self.rig_state.get(&id).cloned().or_else(|| self.station_rig.get(&id).cloned()).unwrap_or(json!({}));
+            let s = self.spaces.get_mut(&id).unwrap();
+            s.rig = crate::rig::Rig::from_value(&src);
+            let rig = &s.rig;
+            s.group_fx = s.groups.iter().map(|(g, d)| (g.clone(), rig.group_fixtures(d.u, &d.ch))).collect();
+        }
+        self.update_looks_tag();
+        self.changed = true;
     }
 }

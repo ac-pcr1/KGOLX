@@ -213,3 +213,64 @@ fn rust_and_node_copies_pair_with_each_other() {
     assert_eq!(get(pb, "/api/state")["spaces"][0]["look"], "night");
     assert_eq!(get(pa, "/api/state")["spaces"][0]["look"], "night");
 }
+
+/// One HTTP request with extra headers; returns (status, body text).
+fn http_h(port: u16, method: &str, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let b = body.map(|v| v.to_string()).unwrap_or_default();
+    let extra: String = headers.iter().map(|(k, v)| format!("{}: {}\r\n", k, v)).collect();
+    write!(s, "{} {} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n{}content-length: {}\r\nconnection: close\r\n\r\n{}", method, path, extra, b.len(), b).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, out.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default())
+}
+
+#[test]
+fn setup_and_look_editing_need_the_programmer_key() {
+    let dir = tmpdir("prog");
+    let p = 18680;
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--programmer-token=k-test".into()]);
+    wait_up(p);
+    let key = [("x-lx-programmer", "k-test")];
+    let def = json!({"def": {"groups": {"key": 50}}});
+    // operators: firing works, Setup, config and look editing don't
+    assert_eq!(post(p, "/api/spaces/main/fire", json!({"look": "am"}))["ok"], true);
+    assert_eq!(http(p, "GET", "/api/config", None).0, 403);
+    assert_eq!(http(p, "POST", "/api/spaces/main/looks/pt/save", Some(def.clone())).0, 403);
+    assert_eq!(http(p, "POST", "/api/spaces/main/preview", Some(def.clone())).0, 403);
+    assert_eq!(http(p, "GET", "/api/setup/main/rig", None).0, 403);
+    assert_eq!(get(p, "/api/setup/whoami"), json!({"ok": true, "programmer": false, "enabled": true}));
+    // the visualizer's patch stays open
+    assert_eq!(http(p, "GET", "/api/spaces/main/patch", None).0, 200);
+    // with the key
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "GET", "/api/setup/whoami", None, &key).1).unwrap()["programmer"], true);
+    assert_eq!(http_h(p, "GET", "/api/config", None, &key).0, 200);
+    let (code, body) = http_h(p, "POST", "/api/spaces/main/looks/pt/save", Some(def), &key);
+    assert_eq!(code, 200, "{}", body);
+    let rig: Value = serde_json::from_str(&http_h(p, "GET", "/api/setup/main/rig", None, &key).1).unwrap();
+    assert_eq!(rig["readOnly"], true);
+    assert!(rig["groups"]["key"]["u"].is_number());
+    let r: Value = serde_json::from_str(&http_h(p, "POST", "/api/setup/main/addFixture", Some(json!({"channel": 900})), &key).1).unwrap();
+    assert_eq!(r["ok"], false);
+    assert!(r["message"].as_str().unwrap().contains("Node build"));
+    // wrong keys: five, then a minute's wait
+    for _ in 0..5 { assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", "nope")]).0, 403); }
+    assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", "nope")]).0, 429);
+    // the programmer's page
+    assert!(get_text(p, "/setup").contains("v2/setup.js"));
+    assert_eq!(http(p, "GET", "/setup/", None).0, 302);
+}
+
+#[test]
+fn setup_is_off_without_a_programmer_key() {
+    let dir = tmpdir("noprog");
+    let p = 18690;
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into()]);
+    wait_up(p);
+    let (code, body) = http(p, "GET", "/api/config", None);
+    assert_eq!(code, 403);
+    assert!(body.contains("--programmer-token"));
+    assert_eq!(get(p, "/api/setup/whoami")["enabled"], false);
+}

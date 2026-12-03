@@ -126,6 +126,9 @@ pub struct LookDef {
     /// The work look: keeps the work lights up where the space holds them off in looks.
     #[serde(default, rename = "workLights", skip_serializing_if = "Option::is_none")]
     pub work_lights: Option<bool>,
+    /// Palette references: {group or "fx:101-110": {ip, cp, pr, fp, bp: palette number}}, played after groups and channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palettes: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -3,6 +3,7 @@
 // Pure JavaScript with no Node imports, so the same file runs in the browser demo.
 
 import { checkStation, resolvePanel } from './station.js';
+import { editRig, groupFixtures, applyPalettes, keyFixtures, fixtureUsage, expand, PALETTE_KINDS } from './rig.js';
 
 export const SOURCES_ALLOWED_ON_AIR = new Set(['rosstalk', 'gpi', 'cc', 'closure', 'rundown', 'shutoff', 'system']);
 
@@ -53,6 +54,11 @@ export class Engine {
     this.onLog = opts.onLog || (() => {});
     this.onChange = opts.onChange || (() => {});
     this.persist = opts.persist || (() => {});
+    // Rig edits (patch, groups, palettes) made on the Setup screens, kept per space beside the looks.
+    this.persistRig = opts.persistRig || (() => {});
+    this.onRig = opts.onRig || (() => {});
+    this.library = opts.library || {}; // extra fixture profiles (config/fixtures), shown as UNCONFIRMED
+    this.rig = structuredClone(opts.rigState || {});
     // Redundancy: 'leader' sends at the space priority, 'follower' at the backup priority, 'syncing' sends nothing.
     this.outputRole = opts.outputRole || 'leader';
     this.passive = false; // a follower mirrors the leader: no sensor or shutoff decisions of its own
@@ -67,21 +73,42 @@ export class Engine {
     this._lastTick = this.now();
   }
 
-  _addSpace(cfg, savedLooks) {
+  // A space's settings with its edited rig (if any) in place of the station file's patch, groups and palettes.
+  _effectiveCfg(cfg) {
+    const r = this.rig[cfg.id];
+    if (!r) return cfg;
+    return { ...cfg, fixtures: r.fixtures, fixtureTypes: r.fixtureTypes, groups: r.groups, palettes: r.palettes };
+  }
+  _rigOf(S) {
+    return { fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, groups: S.cfg.groups || {}, palettes: S.cfg.palettes || {} };
+  }
+  // Groups as addresses, plus the fixtures each holds (for palettes). Universes only ever grow while running.
+  _buildGroups(S, cfg) {
     const groups = {};
-    const universes = new Set();
+    const universes = new Set(S.universes || []);
+    const rig = { fixtures: cfg.fixtures || [], fixtureTypes: cfg.fixtureTypes || {} };
     for (const [g, def] of Object.entries(cfg.groups || {})) {
       // A group may name its own universe; otherwise it uses the space's "universe".
+      const empty = def.ch === '' || def.ch == null || (Array.isArray(def.ch) && !def.ch.length);
       const u = Number(def.u ?? cfg.universe);
+      if (empty && !(Number.isInteger(u) && u >= 1)) { groups[g] = { u: null, ch: [], fixtures: [] }; continue; }
       if (!Number.isInteger(u) || u < 1 || u > 63999) throw new Error(`Space ${cfg.id}, group ${g}: no valid universe (set "u" on the group or "universe" on the space)`);
-      groups[g] = { u, ch: parseChannels(def.ch) };
+      const ch = empty ? [] : parseChannels(def.ch);
+      groups[g] = { u, ch, fixtures: groupFixtures(rig, { u, chList: ch }) };
       universes.add(u);
     }
-    const buf = () => Object.fromEntries([...universes].map(u => [u, new Float32Array(512)]));
+    for (const f of rig.fixtures) universes.add(Number(f[2]));
+    S.groups = groups;
+    S.universes = [...universes];
+    for (const k of ['cur', 'from', 'target']) { S[k] ||= {}; for (const u of S.universes) S[k][u] ||= new Float32Array(512); }
+  }
+
+  _addSpace(baseCfg, savedLooks) {
+    const cfg = this._effectiveCfg(baseCfg);
     const S = {
-      cfg, id: cfg.id, groups, universes: [...universes],
+      cfg, baseCfg, id: cfg.id, groups: {}, universes: [],
       look: null, onAir: false, panic: false, linkedTo: null,
-      cur: buf(), from: buf(), target: buf(), fadeStart: 0, fadeMs: 0, fading: false,
+      cur: {}, from: {}, target: {}, fadeStart: 0, fadeMs: 0, fading: false,
       trims: Object.fromEntries(Object.keys(cfg.trims || {}).map(k => [k, 0])),
       cct: cfg.cct ? cfg.cct.default : null,
       sensor: cfg.sensor ? { auto: false, lux: null, smooth: null, hold: false, trim: 0, floor: cfg.sensor.floor ?? 0, ceiling: cfg.sensor.ceiling ?? 100, level: null, applied: null } : null,
@@ -91,6 +118,7 @@ export class Engine {
       held: {},      // on-air edit lock: look name -> version still on output until the look is fired again
       stack: [],     // "ltp" spaces: looks in the order fired; each holds only the addresses it names
     };
+    this._buildGroups(S, cfg);
     this.spaces.set(cfg.id, S);
     this.looks[cfg.id] = {};
     for (const [name, def] of Object.entries(cfg.looks || {})) {
@@ -118,7 +146,7 @@ export class Engine {
   }
   _updateLooksTag() {
     // FNV-1a over the looks as JSON: cheap, and only compared for equality.
-    const str = JSON.stringify(this.looks);
+    const str = JSON.stringify(this.looks) + (Object.keys(this.rig).length ? JSON.stringify(this.rig) : '');
     let h = 0x811c9dc5;
     for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
     this.looksTag = h.toString(16).padStart(8, '0') + ':' + str.length;
@@ -154,11 +182,25 @@ export class Engine {
       out[u][c - 1] = clamp(pct, 0, 100) * 2.55;
       if (pct > 0) any = true;
     }
+    if (def.palettes && this._applyPaletteRefs(S, def.palettes, out)) any = true;
     if (mods && cct && any && S.cfg.cct && S.cct != null) {
       const { group, min, max } = S.cfg.cct;
       const grp = S.groups[group];
       const f = clamp((S.cct - min) / (max - min), 0, 1);
       if (grp) for (const c of grp.ch) out[grp.u][c - 1] = f * 255;
+    }
+    return any;
+  }
+
+  // A look's palette references: {group or "fx:101-110": {ip, cp, pr, ...: palette number}}. Palettes are
+  // looked up when the look plays, so changing a palette changes every look that uses it (as on Eos).
+  _applyPaletteRefs(S, refs, out) {
+    const pals = S.cfg.palettes || {}, types = S.cfg.fixtureTypes || {}, rig = this._rigOf(S);
+    let any = false;
+    for (const [key, ref] of Object.entries(refs || {})) {
+      const list = ['pr', 'ip', 'cp', 'fp', 'bp'].filter(k => ref?.[k] != null).map(k => pals[k]?.[String(ref[k])]).filter(Boolean);
+      if (!list.length) continue;
+      for (const f of keyFixtures(rig, key, S.groups)) { applyPalettes(out, f, types[f[1]], list); any = true; }
     }
     return any;
   }
@@ -393,7 +435,7 @@ export class Engine {
       return { ok: false, refused: 'on-air edit lock', message: `${S.cfg.name} ON AIR. Preview is locked until it is off air.` };
     }
     const was = !!S.preview;
-    S.preview = def ? { groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) } : null;
+    S.preview = def ? { groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}), ...(def.palettes ? { palettes: def.palettes } : {}), ...(def.workLights ? { workLights: true } : {}) } : null;
     if (def && S.chase) { S.look = S.chase.prevLook; S.chase = null; }
     this._touch(S);
     this._retarget(S, fade);
@@ -415,6 +457,80 @@ export class Engine {
     this.onChange('space', spaceId);
     return { ok: true, deleted: name };
   }
+  // ---------- rig: patch, groups, palettes (Setup screens, programmer only) ----------
+  // Current version of every look in a space, for "what uses this" answers.
+  _looksNow(spaceId) { return Object.fromEntries(Object.keys(this.looks[spaceId] || {}).map(n => [n, this.lookDef(spaceId, n)])); }
+  // Groups the space's own settings depend on: those can't be deleted from Setup.
+  _lockedGroups(S) {
+    const b = S.baseCfg, out = {};
+    if (b.cct?.group) out[b.cct.group] = 'It sets colour temperature for this space. Change that in the station file first.';
+    if (b.workLights?.group) out[b.workLights.group] = 'It is the work light group. Change that in the station file first.';
+    for (const g of Object.keys(b.trims || {})) out[g] = 'It has a trim on the panel. Change that in the station file first.';
+    for (const [n, c] of Object.entries(b.chases || {})) for (const st of c.steps || []) for (const g of Object.keys(st.groups || {})) out[g] ||= `Hit "${c.label || n}" uses it. Change that in the station file first.`;
+    return out;
+  }
+  rigState(spaceId) {
+    const S = this.space(spaceId);
+    const rig = this._rigOf(S), looks = this._looksNow(S.id), locked = this._lockedGroups(S);
+    const usedBy = {};
+    for (const [g, d] of Object.entries(S.groups)) usedBy[g] = { fixtures: d.fixtures.map(f => f[0]), looks: Object.entries(looks).filter(([, def]) => def?.groups?.[g] != null || def?.palettes?.[g]).map(([n]) => n), locked: locked[g] || null };
+    return {
+      space: S.id, name: S.cfg.name, edited: !!this.rig[S.id], editedAt: this.rig[S.id]?.at || null, editedBy: this.rig[S.id]?.by || null,
+      fixtures: rig.fixtures, fixtureTypes: rig.fixtureTypes, groups: Object.fromEntries(Object.entries(rig.groups).map(([g, d]) => [g, { ...d, ...usedBy[g] }])),
+      palettes: rig.palettes, paletteKinds: PALETTE_KINDS,
+      profiles: { ...Object.fromEntries(Object.entries(this.library).map(([id, t]) => [id, { ...t, library: true }])), ...rig.fixtureTypes },
+      looks: Object.entries(looks).map(([n, d]) => ({ name: n, label: d?.label || n })),
+    };
+  }
+  fixtureUsage(spaceId, ch) { const S = this.space(spaceId); return fixtureUsage(this._rigOf(S), ch, this._looksNow(S.id)); }
+  // One edit from the Setup screens. Checks (args.check) only answer what would be affected.
+  editRig(spaceId, action, args = {}, { by = 'api', override = false } = {}) {
+    const S = this.space(spaceId);
+    if (action === 'reset') {
+      if (!this.rig[S.id]) return { ok: true, message: 'Already as the station file has it' };
+      if (S.onAir && !override) return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. Resetting the patch changes the output now. Override?` };
+      delete this.rig[S.id];
+      return this._rigChanged(S, 'reset', { by, note: 'Patch reset to the station file' }, { ok: true, message: `${S.cfg.name}: patch, groups and palettes back to the station file` });
+    }
+    const work = structuredClone(this._rigOf(S));
+    const others = [...this.spaces.values()].filter(o => o !== S).map(o => ({ space: o.cfg.name, fixtures: o.cfg.fixtures || [], fixtureTypes: o.cfg.fixtureTypes || {} }));
+    const looks = this._looksNow(S.id);
+    const r = editRig(work, action, args, { library: this.library, others, looks, locked: this._lockedGroups(S) });
+    if (args.check) return r;
+    // Most edits change what this space is putting out right now, so they follow the on-air lockout.
+    if (S.onAir && !override && action !== 'editGroup') return { ok: false, refused: 'on-air lockout', message: `${S.cfg.name} ON AIR. This ${action.replace(/[A-Z]/g, m => ' ' + m.toLowerCase())} can change the output now. Override?` };
+    this.rig[S.id] = { ...work, at: new Date(this.now()).toISOString(), by };
+    const res = this._rigChanged(S, action, { by, note: r.message }, r);
+    // A deleted fixture's recorded levels come out of the looks (new versions, so it can be rolled back).
+    if (action === 'deleteFixture') {
+      const f = r.deleted;
+      const dead = new Set((res.deadKeys || []));
+      delete res.deadKeys;
+      for (const { look } of r.looks || []) {
+        const def = this.lookDef(S.id, look);
+        const ch = Object.fromEntries(Object.entries(def.channels || {}).filter(([k]) => !dead.has(k)));
+        if (Object.keys(ch).length !== Object.keys(def.channels || {}).length) this.saveLook(S.id, look, { ...structuredClone(def), channels: ch }, { by, note: `Channel ${f} deleted from the patch` });
+      }
+    }
+    return res;
+  }
+  _rigChanged(S, action, { by, note }, r) {
+    const old = S.cfg;
+    S.cfg = this._effectiveCfg(S.baseCfg);
+    this._buildGroups(S, S.cfg);
+    if (action === 'deleteFixture') {
+      const f = old.fixtures.find(x => x[0] === r.deleted), t = old.fixtureTypes?.[f?.[1]];
+      r = { ...r, deadKeys: f ? Array.from({ length: Math.max(1, t?.footprint || 1) }, (_, i) => `${f[2]}/${f[3] + i}`) : [] };
+    }
+    this._updateLooksTag();
+    this.persistRig(this.rig);
+    this.log('rig', { space: S.id, action, by, message: note });
+    this._retarget(S, 0);
+    this.onChange('space', S.id);
+    this.onRig(S.id);
+    return r;
+  }
+
   // ---------- chases (the "hits" bank) ----------
   chaseDef(spaceId, name) { return this.space(spaceId).cfg.chases?.[name] || null; }
   _stepMs(step) { return Math.max(50, ((step.fade ?? 0) + (step.hold ?? 0.5)) * 1000); }
@@ -530,6 +646,7 @@ export class Engine {
     const was = rec.current;
     const clean = { label: def.label || prev?.label || name, fade: def.fade ?? prev?.fade ?? 3, ...(def.level != null || prev?.level != null ? { level: def.level ?? prev.level } : {}), groups: def.groups || {}, ...(def.channels ? { channels: def.channels } : {}) };
     for (const k of ['layer', 'base', 'then', 'workLights']) { const x = def[k] ?? prev?.[k]; if (x != null) clean[k] = x; }
+    if (def.palettes && Object.keys(def.palettes).length) clean.palettes = def.palettes;
     rec.versions.push({ v, at: new Date(this.now()).toISOString(), by, note, def: clean });
     rec.current = v;
     this._updateLooksTag();
@@ -638,10 +755,20 @@ export class Engine {
           remainingMs: S.chase.endsAt == null ? null : Math.max(0, S.chase.endsAt - now), loop: S.chase.loop, prevLook: S.chase.prevLook, source: S.chase.source, by: S.chase.by } : null,
       };
     }
-    return { looksTag: this.looksTag, spaces, rundown: structuredClone(this.rundown), ...(withLooks ? { looks: this.looks } : {}) };
+    return { looksTag: this.looksTag, spaces, rundown: structuredClone(this.rundown), ...(withLooks ? { looks: this.looks, rig: this.rig } : {}) };
   }
   importState(snap, { resumeFades = true } = {}) {
     const now = this.now();
+    if (snap.rig) {
+      // the leader's rig edits come with its looks: rebuild every space whose rig changed
+      const before = JSON.stringify(this.rig);
+      this.rig = structuredClone(snap.rig);
+      if (JSON.stringify(this.rig) !== before) {
+        for (const S of this.spaces.values()) { S.cfg = this._effectiveCfg(S.baseCfg); this._buildGroups(S, S.cfg); }
+        this.persistRig(this.rig);
+        this.onRig(null);
+      }
+    }
     if (snap.looks) { this.looks = structuredClone(snap.looks); this._updateLooksTag(); }
     if (snap.rundown) this.rundown = { rows: Array.isArray(snap.rundown.rows) ? snap.rundown.rows : null, next: Number(snap.rundown.next) || 0 };
 

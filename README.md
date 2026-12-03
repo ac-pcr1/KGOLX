@@ -32,7 +32,9 @@ Other options: `--station=kgo` (or `LX_STATION=kgo`), `--config=path/to/station.
 station), `--port=8080`, `--data=dir` (saved looks, state and the event log; default `data/<station>/`),
 `--unicast=10.x.x.x` (send sACN to one node instead of multicast), `--iface=10.x.x.x` (network card for multicast),
 `--no-sacn`, `--token=secret` (require a token on every command; GET commands take `&token=`; both copies need the
-same token), and `--node=A --peer=http://other-copy:8080` (run as one of two copies, see Redundancy below).
+same token), `--programmer-token=secret` (or `LX_PROGRAMMER_TOKEN`: turns on the programmer's Setup screens and
+look editing, see Programmer setup below; without it they are off) and `--node=A --peer=http://other-copy:8080` (run
+as one of two copies, see Redundancy below).
 
 Try it from a terminal while the panel is open:
 
@@ -264,6 +266,8 @@ the KGO station file. What maps where lives in `config/eos/kgo.map.json`; edit t
   Intensity comes from each cue's tracked levels; other parameters track through the list from home, and palette and
   preset references are looked up.
 - Groups: each Eos group becomes one KGOLX group per universe it touches.
+- Palettes: the intensity, colour and preset palettes, with the values recorded per fixture (focus and beam palettes
+  are left out; KGO has no moving lights). See Programmer setup.
 - Hits: Eos effects become chases on a base look (palette steps, flashes, a six-hue stand-in for rainbow effects).
 - The report (`config/eos/kgo.report.md`, not in git) lists the patch, what was imported, every labelled cue left out,
   and the questions still open. The raw show export is not kept in the repo.
@@ -366,6 +370,44 @@ It stays idle until linked: a **Lighting** button (bottom right) asks for the fe
 It was tested against a stand-in page using KGO 3D's own `lib/three.min.js` and the same globals the viewers use,
 not inside the real viewers, which need a GPU browser.
 
+## Programmer setup: patch, groups and palettes
+
+Patching, groups, palettes, look editing and the controller's config are for the lighting programmer only. Operators
+in the control rooms see STUDIO, B STUDIOS and LOG, nothing else.
+
+- **Turning it on:** start the controller with `--programmer-token=<key>` (or `LX_PROGRAMMER_TOKEN`). Set the same key
+  on both copies. With no key set, Setup and look editing are off everywhere.
+- **Getting in:** open `http://<controller>:8080/setup` and enter the key. That tab shows EDIT, PATCH, GROUPS,
+  PALETTES, sACN and CONFIG beside the operator pages, until LOCK or the tab is closed. Nothing on the operator page
+  links there.
+- **Enforced by the controller, not just hidden:** every Setup route, `GET /api/config` and the look editing routes
+  (save, capture, delete, preview, rollback) answer 403 without the key in the `x-lx-programmer` header. Five wrong
+  keys in a minute from one address get 429 for a minute, and each wrong key is logged. Firing looks, on air, panic,
+  trims, the rundown, Companion and the KGO 3D feed are unchanged.
+- **PATCH:** add fixtures (channel, how many, mode/profile, universe and start address, label, optional group), edit
+  them, or delete them. NEXT FREE CHANNEL and NEXT FREE ADDRESS find room; a fixture can't overlap another one's
+  addresses in any space. Modes come from the rig and from the profile library in `config/fixtures/`; library profiles
+  stay marked UNCONFIRMED until checked on a real fixture. DELETE first lists the groups it comes out of and the looks
+  that recorded it; those looks get a new version without it, so ROLLBACK brings it back.
+- **GROUPS:** create, rename and delete groups, add and take out channels (`101-110, 205`). A group plays on one
+  universe, like the imported Eos groups. The work-light, CCT, trim and hit groups are locked.
+- **PALETTES:** Intensity, Colour and Preset palettes (the Eos IP, CP and PR numbers). The Eos import brings in the
+  show's palettes (17 IP, 19 CP, 4 PR today), with each fixture's recorded values. A palette made here holds values
+  for every fixture that has those parameters. In EDIT, the PALETTES strip applies one to the selected groups; palettes
+  with nothing recorded for those fixtures are dimmed. Looks keep the palette number (`"palettes": {"group":
+  {"cp": "15"}}`), so updating a palette updates every look that uses it, as on Eos. Focus and beam palettes are
+  allowed in the data for rigs with moving lights; KGO has none, so the screen leaves them out.
+- **Where edits live:** on the controller in `data/<station>/rig.json`, copied to the peer, and sent to the KGO 3D
+  link (`patch` messages go again after each edit). RESET TO STATION FILE drops a space's edits. Edits follow the
+  on-air lockout. Re-importing the Eos show changes the station file, not `rig.json`.
+- **Rust build:** plays palettes in looks, reads `rig.json` and the peer's edits, and has the same key gate. Editing the
+  patch, groups and palettes runs on the Node build only for now.
+
+API (all need the key except whoami): `GET /api/setup/whoami`, `GET /api/setup/<space>/rig`,
+`POST /api/setup/<space>/<action>` with `{"args": {...}}` for addFixture, editFixture, deleteFixture, createGroup,
+editGroup, deleteGroup, assign, unassign, savePalette and deletePalette, `POST /api/setup/<space>/check/<action>` (what
+it would touch, nothing changed) and `POST /api/setup/<space>/reset`.
+
 ## Files
 
 - `config/stations/kgo.json`, `config/stations/kfsn.json`: one file per station (spaces, universes, channel groups,
@@ -373,6 +415,8 @@ not inside the real viewers, which need a GPU browser.
 - `src/station.js`: checks a station file, works out the panel tabs and the simulation start
 - `src/engine.js`: looks, fades, lockout, work light, shutoff, sensor, trims, CCT, versions, hits, state snapshots
   (also runs in the browser)
+- `src/rig.js`: the patch, groups and palettes, and the programmer's edits to them; `src/profiles.js`: the fixture
+  profile library (`config/fixtures/`)
 - `src/peer.js`: the two-copy logic (roles, terms, takeover, matching triggers, handover)
 - `src/commands.js`: one command shape for every change, so either copy can run it or pass it on
 - `src/server.js`: HTTP API, director panel, WebSocket feed, main loop
@@ -391,7 +435,8 @@ not inside the real viewers, which need a GPU browser.
   (see Shared rundown); which PCR system sends the playlist cues is still open.
 - A real light sensor: the rooftop takes readings at `POST /api/spaces/rooftop/sensor {"lux": n}`; a sensor box
   (for example an IoCore2 0-10 V input) would post there.
-- User logins and permissions (a shared token only).
+- User logins and permissions: one shared programmer key, and an optional shared token for commands.
+- Patch editing in the Rust build (it plays edits made on the Node build).
 - Failover tested on real nodes and switches (it is tested here between two processes on one machine), and each
   node's behaviour when both copies stop.
 
@@ -411,7 +456,8 @@ Each panel remembers its view; TILES is the default.
   Keys and dials are clickable; each key's Companion URL is in its tooltip.
 
 `rundown.html` and `deck.html` open the same page on that view. Behind the nav: B STUDIOS (every secondary space on
-one page), EDIT, sACN (live output per universe, every address labelled from the patch), SETUP (read only) and LOG.
+one page) and LOG. The programmer's tab (`/setup`, see Programmer setup) adds EDIT, PATCH, GROUPS, PALETTES, sACN (live
+output per universe, every address labelled from the patch) and CONFIG (read only).
 The first panel is still at `legacy.html`.
 
 EDIT has a LAYOUT switch for the group controls, remembered per panel: **FADERS** (the default: short up/down

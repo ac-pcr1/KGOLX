@@ -2,6 +2,7 @@
 // Studio lighting controller: HTTP API + director panel, RossTalk, closures, sACN out, WebSocket live feed,
 // and a peer copy that takes over if this one stops.
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,7 @@ import { SacnSender, SacnReceiver } from './sacn.js';
 import { WsHub } from './ws.js';
 import { startRossTalk, startClosureUdp } from './inputs.js';
 import { execCommand, encodeB64 } from './commands.js';
+import { loadProfileLibrary } from './profiles.js';
 import { PeerNode } from './peer.js';
 import { simulationStart, defaultHitSpace } from './station.js';
 import '../public/v2/deckmap.js';
@@ -42,17 +44,27 @@ fs.mkdirSync(dataDir, { recursive: true });
 const looksFile = path.join(dataDir, 'looks.json');
 const logFile = path.join(dataDir, 'events.log');
 const stateFile = path.join(dataDir, 'state.json');
+const rigFile = path.join(dataDir, 'rig.json'); // patch, groups and palettes edited on the Setup screens
 const httpPort = +(args.port || ctl.httpPort || 8080);
 const nodeName = String(args.node || 'A').toUpperCase().slice(0, 1);
 const peerUrl = typeof args.peer === 'string' ? args.peer.replace(/\/$/, '') : null;
 if (args.backup) { console.error('--backup is gone: run two copies with --node=A --peer=http://B:8080 and --node=B --peer=http://A:8080'); process.exit(2); }
 const token = args.token || process.env.LX_TOKEN || null;
+// Programmer access: Setup (patch, groups, palettes, config) and look editing need this key, sent as the
+// x-lx-programmer header. With no key set, those screens and their API are off.
+const progToken = typeof args['programmer-token'] === 'string' ? args['programmer-token'] : process.env.LX_PROGRAMMER_TOKEN || null;
+const sha = v => crypto.createHash('sha256').update(String(v)).digest();
+const isProgrammer = req => !!progToken && crypto.timingSafeEqual(sha(req.headers['x-lx-programmer'] || ''), sha(progToken));
+const badKeys = new Map(); // addr -> [times]: five wrong keys in a minute locks that address out for a minute
 const sim = !!args.sim;
 const bindHost = args.host || '0.0.0.0';
 
 // ---------- engine ----------
 let looksState = {};
 try { looksState = JSON.parse(fs.readFileSync(looksFile, 'utf8')); } catch {}
+let rigState = {};
+try { rigState = JSON.parse(fs.readFileSync(rigFile, 'utf8')); } catch {}
+const library = loadProfileLibrary(path.join(ROOT, 'config/fixtures'));
 const recent = [];
 let hub;
 let stateDirty = true, lastLevels = 0, lastState = 0, lastSacnForce = 0;
@@ -62,6 +74,19 @@ let engine;
 try { engine = new Engine(config, {
   outputRole: peerUrl ? 'syncing' : 'leader',
   looksState,
+  rigState,
+  library,
+  persistRig(rig) {
+    const tmp = rigFile + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(rig, null, 1));
+    fs.renameSync(tmp, rigFile);
+  },
+  onRig(id) {
+    // Visualizers that asked for the patch get it again; panels are told to reload theirs.
+    hub?.broadcast({ type: 'patch', station: stationId, spaces: patchSpaces() }, c => c.opts.patch);
+    hub?.broadcast({ type: 'rig', space: id, tag: engine.looksTag });
+    stateDirty = true;
+  },
   onLog(entry) {
     recent.push(entry); if (recent.length > 500) recent.shift();
     fs.appendFile(logFile, JSON.stringify(entry) + '\n', () => {});
@@ -155,7 +180,8 @@ hub = new WsHub({
       // fixture's intensity and colour out of the universes (public/lx-fixtures.js decodes it). It turns universes on.
       if (msg.patch) {
         c.opts.universes = true;
-        hub.send(c, { type: 'patch', station: stationId, spaces: Object.fromEntries([...engine.spaces.keys()].map(id => [id, spacePatch(id)]).filter(([, p]) => p.fixtures.length)) });
+        c.opts.patch = true; // and again whenever the patch is edited
+        hub.send(c, { type: 'patch', station: stationId, spaces: patchSpaces() });
       }
       hub.send(c, levelsMsg(true, c.opts.universes));
     } else if (msg.type === 'render') {
@@ -175,9 +201,10 @@ function hello() {
     universes: allUniverses,
   };
 }
+function patchSpaces() { return Object.fromEntries([...engine.spaces.keys()].map(id => [id, spacePatch(id)]).filter(([, p]) => p.fixtures.length)); }
 function spacePatch(id) {
   const S = engine.space(id);
-  return { id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, workLights: S.cfg.workLights?.group || null, looks: Object.keys(engine.looks[id] || {}).map(n => ({ name: n, label: engine.lookDef(id, n)?.label || n, layer: engine.lookDef(id, n)?.layer || null })) };
+  return { id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, palettes: S.cfg.palettes || {}, workLights: S.cfg.workLights?.group || null, looks: Object.keys(engine.looks[id] || {}).map(n => ({ name: n, label: engine.lookDef(id, n)?.label || n, layer: engine.lookDef(id, n)?.layer || null })) };
 }
 let levelSeq = 0;
 function levelsMsg(full, withUniverses) {
@@ -235,17 +262,31 @@ function fullHealth() {
 }
 
 const routes = [];
-const route = (method, pattern, fn) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn });
+const route = (method, pattern, fn, opts = {}) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, ...opts });
+// Programmer-only routes: refused here, on the server, without the programmer key.
+const prog = (method, pattern, fn) => route(method, pattern, fn, { programmer: true });
 
 route('GET', '/api/state', () => ({ ...engine.state(), node: nodeName, peer: peer.status() }));
 route('GET', '/api/levels', (q) => levelsMsg(true, q.get('universes') === '1'));
 route('GET', '/api/health', () => fullHealth());
 route('GET', '/api/log', (q) => recent.slice(-Math.min(500, +(q.get('n') || 200))));
-route('GET', '/api/config', () => ({ ...hello(), triggers: config.triggers || {}, controllerCfg: { ...ctl, redundancy: undefined }, spaces: config.spaces.map(s => ({ id: s.id, name: s.name, priority: s.priority ?? 150, idleShutoffMin: s.idleShutoffMin || 0, universes: [...engine.space(s.id).universes], looks: Object.keys(s.looks || {}).length })) }));
+prog('GET', '/api/config', () => ({ ...hello(), triggers: config.triggers || {}, controllerCfg: { ...ctl, redundancy: undefined }, spaces: config.spaces.map(s => ({ id: s.id, name: s.name, priority: s.priority ?? 150, idleShutoffMin: s.idleShutoffMin || 0, universes: [...engine.space(s.id).universes], looks: Object.keys(s.looks || {}).length })) }));
 route('GET', '/api/looks/:space/:look', (q, p) => engine.lookDef(p.space, p.look) || { error: 'not found' });
 // Groups and fixture profiles of a space, for Edit Levels and the sACN view.
 route('GET', '/api/spaces/:id/patch', (q, p) => spacePatch(p.id));
 route('GET', '/api/looks/:space/:look/history', (q, p) => engine.history(p.space, p.look) || { error: 'not found' });
+
+// ---------- Setup (programmer only): patch, groups, palettes ----------
+route('GET', '/api/setup/whoami', (q, p, b, req) => ({ ok: true, programmer: isProgrammer(req), enabled: !!progToken }));
+prog('GET', '/api/setup/:id/rig', (q, p) => engine.rigState(p.id));
+// What an edit would affect, without making it: the confirm dialogs ask this first.
+prog('POST', '/api/setup/:id/check/:action', (q, p, b) => engine.editRig(p.id, p.action, { ...(b.args || {}), check: true }));
+prog('POST', '/api/setup/:id/reset', (q, p, b) => submit({ op: 'rig', space: p.id, action: 'reset', args: {}, override: !!b.override, source: 'panel', by: by(b, 'programmer') }));
+prog('POST', '/api/setup/:id/:action', (q, p, b) => {
+  if (!['addFixture', 'editFixture', 'deleteFixture', 'createGroup', 'editGroup', 'deleteGroup', 'assign', 'unassign', 'savePalette', 'deletePalette'].includes(p.action)) throw new Error(`Unknown setup action ${p.action}`);
+  const { override, by: _b, ...a } = b.args || b;
+  return submit({ op: 'rig', space: p.id, action: p.action, args: a, override: !!b.override, source: 'panel', by: by(b, 'programmer') });
+});
 
 // Every change goes through submit(): run here if this copy leads, otherwise passed to the leader.
 const panelSrc = b => (b.source === 'companion' ? 'companion' : 'panel');
@@ -263,17 +304,17 @@ route('POST', '/api/spaces/:id/sensor', (q, p, b) => submit({ op: 'sensor', spac
 route('POST', '/api/spaces/:id/sensor-mode', (q, p, b) => submit({ op: 'sensorMode', space: p.id, mode: { auto: b.auto, hold: b.hold, trim: b.trim, floor: b.floor, ceiling: b.ceiling }, source: 'panel', override: !!b.override, by: by(b) }));
 route('POST', '/api/spaces/:id/keep-on', (q, p, b) => submit({ op: 'keepOn', space: p.id, by: by(b) }));
 route('POST', '/api/spaces/:id/link', (q, p, b) => submit({ op: 'link', space: p.id, to: b.to || null, by: by(b) }));
-route('POST', '/api/spaces/:id/looks/:look/save', (q, p, b) => submit(b.def
+prog('POST', '/api/spaces/:id/looks/:look/save', (q, p, b) => submit(b.def
   ? { op: 'saveLook', space: p.id, look: p.look, def: b.def, note: b.note || '', by: by(b) }
   : { op: 'saveCurrent', space: p.id, look: p.look, label: b.label, note: b.note, by: by(b) }));
-route('POST', '/api/spaces/:id/looks/:look/capture', (q, p, b) => {
+prog('POST', '/api/spaces/:id/looks/:look/capture', (q, p, b) => {
   if (!receiver) throw new Error('sACN input is off');
   const frames = receiver.snapshot(engine.space(p.id).universes);
   return submit({ op: 'capture', space: p.id, look: p.look, label: b.label, by: by(b), frames: Object.fromEntries(Object.entries(frames).map(([u, f]) => [u, encodeB64(f)])) });
 });
-route('POST', '/api/spaces/:id/looks/:look/delete', (q, p, b) => submit({ op: 'deleteLook', space: p.id, look: p.look, by: by(b) }));
-route('POST', '/api/spaces/:id/preview', (q, p, b) => submit({ op: 'preview', space: p.id, def: b.def || null, override: !!b.override, source: 'panel', by: by(b) }));
-route('POST', '/api/spaces/:id/looks/:look/rollback', (q, p, b) => submit({ op: 'rollback', space: p.id, look: p.look, version: b.version, by: by(b) }));
+prog('POST', '/api/spaces/:id/looks/:look/delete', (q, p, b) => submit({ op: 'deleteLook', space: p.id, look: p.look, by: by(b) }));
+prog('POST', '/api/spaces/:id/preview', (q, p, b) => submit({ op: 'preview', space: p.id, def: b.def || null, override: !!b.override, source: 'panel', by: by(b) }));
+prog('POST', '/api/spaces/:id/looks/:look/rollback', (q, p, b) => submit({ op: 'rollback', space: p.id, look: p.look, version: b.version, by: by(b) }));
 route('POST', '/api/spaces/:id/chase', (q, p, b) => submit({ op: 'chase', space: p.id, chase: b.chase, loop: b.loop, override: !!b.override, source: panelSrc(b), by: by(b) }));
 route('POST', '/api/spaces/:id/chase/stop', (q, p, b) => submit({ op: 'stopChase', space: p.id, override: !!b.override, source: panelSrc(b), by: by(b) }));
 route('POST', '/api/closure/:n', (q, p, b) => submit({ op: 'closure', n: +p.n, state: b.state === 'open' ? 'open' : 'close', source: 'closure', by: by(b, 'closure-http') }));
@@ -337,16 +378,25 @@ route('GET', '/api/companion-peer', () => {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   try {
-    if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization', 'access-control-allow-methods': 'GET, POST' }); return res.end(); }
+    if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, authorization, x-lx-programmer', 'access-control-allow-methods': 'GET, POST' }); return res.end(); }
     if (url.pathname.startsWith('/api/')) {
       const writes = req.method === 'POST' || /^\/api\/(fire|onair|panic|release|trim|chase|chase\/stop)$/.test(url.pathname);
-      if (token && writes && req.headers.authorization !== `Bearer ${token}` && url.searchParams.get('token') !== token) return send(res, 401, { ok: false, message: 'Token required' });
+      const programmer = isProgrammer(req);
+      if (token && writes && !programmer && req.headers.authorization !== `Bearer ${token}` && url.searchParams.get('token') !== token) return send(res, 401, { ok: false, message: 'Token required' });
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = url.pathname.match(r.re);
         if (!m) continue;
+        if (r.programmer && !programmer) {
+          if (!progToken) return send(res, 403, { ok: false, programmer: false, message: 'Setup is off on this controller. Start it with --programmer-token (or LX_PROGRAMMER_TOKEN) to turn it on.' });
+          const addr = req.socket.remoteAddress || '?', now = Date.now();
+          const tries = (badKeys.get(addr) || []).filter(t => now - t < 60000);
+          if (tries.length >= 5) return send(res, 429, { ok: false, programmer: false, message: 'Too many wrong programmer keys. Wait a minute.' });
+          if (req.headers['x-lx-programmer']) { tries.push(now); badKeys.set(addr, tries); engine.log('refused', { message: `Wrong programmer key from ${addr}`, by: 'setup' }); }
+          return send(res, 403, { ok: false, programmer: false, message: 'Programmer key required' });
+        }
         const body = req.method === 'POST' ? await readBody(req) : {};
-        const out = await r.fn(url.searchParams, m.groups || {}, body);
+        const out = await r.fn(url.searchParams, m.groups || {}, body, req);
         if (out && out.__text != null) return send(res, 200, out.__text, 'text/plain; charset=utf-8');
         return send(res, out && out.ok === false && out.refused ? 409 : 200, out);
       }
@@ -355,6 +405,8 @@ const server = http.createServer(async (req, res) => {
     // static files
     let p = url.pathname === '/' ? '/index.html' : url.pathname;
     if (p === '/monitor') p = '/monitor.html';
+    if (p === '/setup/') { res.writeHead(302, { location: '/setup' }); return res.end(); }
+    if (p === '/setup') p = '/index.html'; // the programmer's entry: same panel, opens on the unlock page
     const file = path.join(ROOT, 'public', path.normalize(p).replace(/^(\.\.[/\\])+/, ''));
     if (!file.startsWith(path.join(ROOT, 'public'))) return send(res, 403, 'Forbidden', 'text/plain');
     const isEngine = p === '/engine.js';

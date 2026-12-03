@@ -3,11 +3,11 @@
 import { Engine } from './engine.js';
 import { simulationStart } from './station.js';
 
-export function createDemoBackend(config) {
+export function createDemoBackend(config, library = {}) {
   const listeners = [];
   const log = [];
   const emit = m => listeners.forEach(f => f(m));
-  const engine = new Engine(config, { onLog: e => { log.push(e); if (log.length > 300) log.shift(); emit({ type: 'event', event: e }); dirty = true; }, onChange: () => { dirty = true; } });
+  const engine = new Engine(config, { onLog: e => { log.push(e); if (log.length > 300) log.shift(); emit({ type: 'event', event: e }); dirty = true; }, onChange: () => { dirty = true; }, library, onRig: space => emit({ type: 'rig', space, tag: engine.looksTag }) });
   let dirty = true;
   const peerStatus = { node: 'A', role: 'leader', standalone: true, takeovers: 0, pending: 0, peer: null };
   simulationStart(engine, config);
@@ -32,7 +32,13 @@ export function createDemoBackend(config) {
     ['GET', /^\/api\/log/, () => log.slice(-150)],
     ['GET', /^\/api\/looks\/([^/]+)\/([^/]+)\/history$/, (b, m) => engine.history(m[1], m[2])],
     ['GET', /^\/api\/looks\/([^/]+)\/([^/]+)$/, (b, m) => engine.lookDef(m[1], m[2]) || { error: 'not found' }],
-    ['GET', /^\/api\/spaces\/([^/]+)\/patch$/, (b, m) => { const S = engine.space(m[1]); return { id: S.id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {} }; }],
+    ['GET', /^\/api\/spaces\/([^/]+)\/patch$/, (b, m) => { const S = engine.space(m[1]); return { id: S.id, name: S.cfg.name, groups: Object.fromEntries(Object.entries(S.groups).map(([g, d]) => [g, { u: d.u, ch: d.ch, label: S.cfg.groups[g]?.label || null }])), fixtures: S.cfg.fixtures || [], fixtureTypes: S.cfg.fixtureTypes || {}, palettes: S.cfg.palettes || {}, workLights: S.cfg.workLights?.group || null }; }],
+    // Setup (programmer): the demo page is always in programmer mode, so these need no key here.
+    ['GET', /^\/api\/setup\/whoami$/, () => ({ ok: true, programmer: true, enabled: true, demo: true })],
+    ['GET', /^\/api\/setup\/([^/]+)\/rig$/, (b, m) => engine.rigState(m[1])],
+    ['POST', /^\/api\/setup\/([^/]+)\/check\/([^/]+)$/, (b, m) => engine.editRig(m[1], m[2], { ...(b.args || {}), check: true })],
+    ['POST', /^\/api\/setup\/([^/]+)\/reset$/, (b, m) => engine.editRig(m[1], 'reset', {}, { by: 'programmer', override: !!b.override })],
+    ['POST', /^\/api\/setup\/([^/]+)\/([A-Za-z]+)$/, (b, m) => { const { override, by, ...a } = b.args || b; return engine.editRig(m[1], m[2], a, { by: 'programmer', override: !!b.override }); }],
     ['GET', /^\/api\/levels/, () => ({ ...levelsMsg(), universes: Object.fromEntries(Object.entries(engine.outputs()).map(([u, o]) => [u, { priority: o.priority, data: btoa(String.fromCharCode(...o.data)) }])) })],
     ['GET', /^\/api\/config$/, () => ({ controller: engine.ctl.name, station: engine.station, triggers: config.triggers || {}, controllerCfg: config.controller || {}, spaces: config.spaces.map(s => ({ id: s.id, name: s.name, priority: s.priority ?? 150, idleShutoffMin: s.idleShutoffMin || 0, universes: [...engine.space(s.id).universes], looks: Object.keys(s.looks || {}).length })) })],
     ['POST', /^\/api\/spaces\/([^/]+)\/preview$/, (b, m) => engine.setPreview(m[1], b.def || null, { ...P(b), fade: b.fade })],

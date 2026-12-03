@@ -487,9 +487,41 @@ export function buildSpace(show, map, prevSpace = {}) {
       }
     }
   }
+  // Palettes: Eos intensity, colour and preset palettes, with their values per fixture (or per fixture type for
+  // by-type palettes), so the Setup screen and looks can use them. Focus and beam palettes are left out: KGO has no
+  // moving lights. Values become percent; Eos intensity (parameter 1) becomes the palette's level.
+  const palettes = {};
+  const inSpace = new Map(fixtures.map(f => [String(f[0]), f]));
+  const pct = raw => { const m = /^[a-z]?(\d+(?:\.\d+)?)$/.exec(String(raw)); if (!m) return null; const v = Number(m[1]); return Math.round((v > 255 ? v / 655.35 : v / 2.55) * 10) / 10; };
+  const named = (vals, levels, chan) => {
+    const o = {};
+    if (levels?.[chan] != null) o._level = Math.round(levels[chan] / 2.55 * 10) / 10;
+    for (const [pid, raw] of Object.entries(vals || {})) {
+      const v = pct(raw); if (v == null) continue;
+      if (Number(pid) === 1) o._level = v; else o[show.params[pid]?.name || `P${pid}`] = v;
+    }
+    return o;
+  };
+  const addPal = (kind, id, label, src, levels, typeChans = []) => {
+    const p = { label: label || `${kind.toUpperCase()} ${id}`, eos: `${kind.toUpperCase()} ${id}` };
+    const byType = new Set(typeChans.map(String));
+    for (const chan of new Set([...Object.keys(src || {}), ...Object.keys(levels || {})])) {
+      const f = inSpace.get(String(chan)); if (!f) continue;
+      const o = named(src?.[chan], levels, chan); if (!Object.keys(o).length) continue;
+      if (byType.has(String(chan))) (p.byType ||= {})[f[1]] = { ...p.byType?.[f[1]], ...o };
+      else (p.byFixture ||= {})[f[0]] = o;
+    }
+    if (p.byType || p.byFixture) (palettes[kind] ||= {})[id] = p;
+  };
+  for (const [id, pal] of Object.entries(show.palettes.IP)) addPal('ip', id, pal.label, pal.values, null, pal.typeChans);
+  for (const [id, pal] of Object.entries(show.palettes.CP)) addPal('cp', id, pal.label, pal.values, null, pal.typeChans);
+  for (const [id, pr] of Object.entries(show.presets)) addPal('pr', id, pr.label, pr.values, pr.levels);
+  report.palettes = Object.fromEntries(Object.entries(palettes).map(([k, v]) => [k, Object.keys(v).length]));
+
   const space = {
     ...prevSpace,
     fixtureTypes, fixtures,
+    ...(Object.keys(palettes).length ? { palettes } : {}),
     ...(map.name ? { name: map.name } : {}),
     universes,
     groups,
@@ -646,6 +678,7 @@ function main(argv) {
   console.log(`${show.title}: ${Object.keys(show.patch).length} patched channels, ${Object.keys(show.lists).length} cue lists, ${Object.values(show.lists).reduce((n, l) => n + l.cues.length, 0)} cues, ${Object.keys(show.effects).length} effects.`);
   console.log(`Space "${map.space}": universes ${Object.keys(space.universes).join(', ')}; ${Object.keys(space.groups).length} groups; looks ${Object.keys(space.looks).join(', ')}; hits ${space.hits.join(', ')}.`);
   console.log(`${report.unclear.length} labelled cues not mapped (see the report).`);
+  if (report.palettes && Object.keys(report.palettes).length) console.log(`Palettes: ${Object.entries(report.palettes).map(([k, n]) => `${n} ${k.toUpperCase()}`).join(', ')} (focus and beam palettes left out).`);
   if (report.workLights.length) console.log(`Work lights up in ${report.workLights.length} cue${report.workLights.length > 1 ? 's' : ''} (held off by KGOLX, levels kept; see the report): ${report.workLights.map(w => w.name).join(', ')}.`);
   if (report.warnings.length) console.log(`Warnings: ${report.warnings.join('; ')}`);
   if (args.includes('--write')) {

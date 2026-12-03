@@ -50,7 +50,11 @@ pub struct Server {
     started: f64,
     level_seq: AtomicU64,
     looks_file: PathBuf,
+    rig_file: PathBuf,
     state_file: PathBuf,
+    /// programmer key: Setup and look editing need it (x-lx-programmer); None = those are off
+    prog_token: Option<String>,
+    bad_keys: Mutex<HashMap<String, Vec<f64>>>,
     dials: Mutex<HashMap<String, usize>>,
 }
 
@@ -120,6 +124,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| root.join("data").join(&station_id));
     if let Err(e) = fs::create_dir_all(&data_dir) { eprintln!("Cannot make data folder {}: {}", data_dir.display(), e); return 2; }
     let looks_file = data_dir.join("looks.json");
+    let rig_file = data_dir.join("rig.json"); // patch and palette edits from the Node build's Setup screens
     let log_path = data_dir.join("events.log");
     let state_file = data_dir.join("state.json");
     let http_port: u16 = arg("port").and_then(|p| p.parse().ok()).or(ctl.http_port).unwrap_or(8080);
@@ -130,6 +135,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         return 2;
     }
     let token = arg("token").or_else(|| std::env::var("LX_TOKEN").ok()).filter(|t| !t.is_empty());
+    let prog_token = arg("programmer-token").or_else(|| std::env::var("LX_PROGRAMMER_TOKEN").ok()).filter(|t| !t.is_empty());
     let sim = flag("sim");
     let bind_host = arg("host").unwrap_or_else(|| "0.0.0.0".into());
 
@@ -141,6 +147,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; }
     };
     for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
+    if let Some(r) = fs::read_to_string(&rig_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) { engine.load_rig(&r); }
     let settings = Settings::from(&ctl.redundancy);
     let peer = Peer::new(&node, &mut engine, raw.get("triggers").cloned().unwrap_or(json!({})), peer_url.is_none(), settings.clone(), persisted);
     let universes: Vec<u16> = engine.spaces.values().flat_map(|s| s.universes.clone()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -164,7 +171,7 @@ pub fn run(argv: Vec<String>) -> i32 {
         core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
         hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
-        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, state_file, dials: Mutex::new(HashMap::new()),
+        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, prog_token, bad_keys: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
     });
 
     // ---------- inputs ----------
@@ -369,11 +376,11 @@ impl Server {
     // ---------- feed messages ----------
     fn space_patch(&self, c: &Core, id: &str) -> Option<Value> {
         let sp = c.e.spaces.get(id)?;
-        let raw = self.raw["spaces"].as_array().and_then(|a| a.iter().find(|s| s["id"] == json!(id))).cloned().unwrap_or(json!({}));
+        let raw = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
         let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
         let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()), "layer": d.and_then(|d| d.layer.clone())}) }).collect()).unwrap_or_default();
         Some(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({})),
-            "workLights": sp.cfg.work_lights.as_ref().map(|w| w.group.clone()), "looks": looks}))
+            "palettes": raw.get("palettes").cloned().unwrap_or(json!({})), "workLights": sp.cfg.work_lights.as_ref().map(|w| w.group.clone()), "looks": looks}))
     }
     fn hello(&self, c: &Core) -> Value {
         let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
@@ -443,6 +450,13 @@ impl Server {
                 c.e.changed = false;
                 c.p.role_changed = false;
                 let looks = if c.e.looks_dirty { c.e.looks_dirty = false; serde_json::to_string_pretty(&c.e.looks).ok() } else { None };
+                if c.e.rig_dirty {
+                    c.e.rig_dirty = false;
+                    if let Ok(r) = serde_json::to_string_pretty(&c.e.rig_state) {
+                        let tmp = self.rig_file.with_extension("json.tmp");
+                        if fs::write(&tmp, r).is_ok() { let _ = fs::rename(&tmp, &self.rig_file); }
+                    }
+                }
                 let levels = if clients && ((changed && now - last_levels >= 50.0) || now - last_levels >= 1000.0) {
                     last_levels = now;
                     Some((self.levels(c, false), if any_u { Some(self.levels(c, true)) } else { None }))
@@ -488,10 +502,11 @@ impl Server {
         st.set_read_timeout(Some(Duration::from_secs(60))).ok();
         let Ok(rd) = st.try_clone() else { return };
         let mut reader = BufReader::new(rd);
+        let peer = st.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
         let mut w = st;
         loop {
             let req = match read_request(&mut reader) {
-                Ok(Some(r)) => r,
+                Ok(Some(mut r)) => { r.peer = peer.clone(); r }
                 Ok(None) => return,
                 Err(e) => { let _ = write_response(&mut w, 400, "application/json", json!({"ok": false, "message": e.to_string()}).to_string().as_bytes(), false, &[]); return; }
             };
@@ -565,15 +580,41 @@ impl Server {
     fn handle(&self, req: &Request) -> (u16, String, Vec<u8>, Vec<(&'static str, String)>) {
         let json_out = |code: u16, v: Value| (code, "application/json".to_string(), v.to_string().into_bytes(), vec![]);
         if req.method == "OPTIONS" {
-            return (204, "text/plain".into(), vec![], vec![("access-control-allow-headers", "content-type, authorization".into()), ("access-control-allow-methods", "GET, POST".into())]);
+            return (204, "text/plain".into(), vec![], vec![("access-control-allow-headers", "content-type, authorization, x-lx-programmer".into()), ("access-control-allow-methods", "GET, POST".into())]);
         }
         if let Some(rest) = req.path.strip_prefix("/api/") {
             let writes = req.method == "POST" || matches!(rest, "fire" | "onair" | "panic" | "release" | "trim" | "chase" | "chase/stop");
+            let programmer = self.is_programmer(req);
             if let Some(t) = &self.token {
-                let good = req.header("authorization") == Some(&format!("Bearer {}", t)) || req.q("token") == Some(t.as_str());
+                let good = programmer || req.header("authorization") == Some(&format!("Bearer {}", t)) || req.q("token") == Some(t.as_str());
                 if writes && !good { return json_out(401, json!({"ok": false, "message": "Token required"})); }
             }
             let seg: Vec<&str> = rest.split('/').collect();
+            // Programmer only: Setup (patch, groups, palettes), config, and editing looks. Operators fire looks.
+            let prog_only = match (req.method.as_str(), seg.as_slice()) {
+                ("GET", ["config"]) => true,
+                ("GET", ["setup", "whoami"]) => false,
+                (_, ["setup", ..]) => true,
+                ("POST", ["spaces", _, "preview"]) => true,
+                ("POST", ["spaces", _, "looks", _, "save" | "capture" | "delete" | "rollback"]) => true,
+                _ => false,
+            };
+            if prog_only && !programmer {
+                if self.prog_token.is_none() {
+                    return json_out(403, json!({"ok": false, "programmer": false, "message": "Setup is off on this controller. Start it with --programmer-token (or LX_PROGRAMMER_TOKEN) to turn it on."}));
+                }
+                let now = now_ms();
+                let mut bad = self.bad_keys.lock().unwrap_or_else(|e| e.into_inner());
+                let tries = bad.entry(req.peer.clone()).or_default();
+                tries.retain(|t| now - t < 60000.0);
+                if tries.len() >= 5 { return json_out(429, json!({"ok": false, "programmer": false, "message": "Too many wrong programmer keys. Wait a minute."})); }
+                if req.header("x-lx-programmer").is_some() {
+                    tries.push(now);
+                    drop(bad);
+                    lock(&self.core).e.log("refused", json!({"message": format!("Wrong programmer key from {}", req.peer), "by": "setup"}));
+                }
+                return json_out(403, json!({"ok": false, "programmer": false, "message": "Programmer key required"}));
+            }
             let body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
             return match self.route(&req.method, &seg, req, &body) {
                 None => json_out(404, json!({"ok": false, "message": "No such API route"})),
@@ -588,6 +629,8 @@ impl Server {
         // static files
         let mut p = if req.path == "/" { "/index.html".to_string() } else { req.path.clone() };
         if p == "/monitor" { p = "/monitor.html".into(); }
+        if p == "/setup/" { return (302, "text/plain".into(), vec![], vec![("location", "/setup".into())]); }
+        if p == "/setup" { p = "/index.html".into(); } // the programmer's entry: same panel, opens on the unlock page
         if p.split(['/', '\\']).any(|s| s == "..") { return (403, "text/plain".into(), b"Forbidden".to_vec(), vec![]); }
         let file = if p == "/engine.js" { self.root.join("src/engine.js") } else { self.root.join("public").join(p.trim_start_matches('/')) };
         match fs::read(&file) {
@@ -599,6 +642,30 @@ impl Server {
             }
             Err(_) => (404, "text/plain".into(), b"Not found".to_vec(), vec![]),
         }
+    }
+
+    /// The programmer key, compared without stopping at the first wrong character.
+    fn is_programmer(&self, req: &Request) -> bool {
+        let (Some(t), Some(k)) = (&self.prog_token, req.header("x-lx-programmer")) else { return false };
+        let (a, b) = (t.as_bytes(), k.as_bytes());
+        let mut diff = a.len() ^ b.len();
+        for i in 0..a.len().max(b.len()) { diff |= (*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&1)) as usize; }
+        diff == 0
+    }
+    /// What the Setup screens read: this build plays the patch and palettes but can't edit them yet.
+    fn setup_rig(&self, c: &Core, id: &str) -> Option<Value> {
+        let sp = c.e.spaces.get(id)?;
+        let src = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
+        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| json!({"name": n, "label": c.e.look_def(id, n).and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone())})).collect()).unwrap_or_default();
+        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| {
+            let fx: Vec<Value> = sp.group_fx.get(g).map(|l| l.iter().map(|i| json!(sp.rig.fixtures[*i].ch)).collect()).unwrap_or_default();
+            let cfg = sp.cfg.groups.get(g);
+            (g.clone(), json!({"u": d.u, "ch": crate::util::spec_of(&d.ch), "label": cfg.and_then(|x| x.label.clone()), "fixtures": fx, "looks": [], "locked": "Patch editing is in the Node build"}))
+        }).collect();
+        Some(json!({"space": id, "name": sp.cfg.name, "edited": c.e.rig_state.contains_key(id), "editedAt": src.get("at"), "editedBy": src.get("by"),
+            "fixtures": src.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": src.get("fixtureTypes").cloned().unwrap_or(json!({})),
+            "groups": groups, "palettes": src.get("palettes").cloned().unwrap_or(json!({})), "paletteKinds": ["ip", "cp", "pr"],
+            "profiles": src.get("fixtureTypes").cloned().unwrap_or(json!({})), "looks": looks, "readOnly": true}))
     }
 
     fn route(&self, method: &str, seg: &[&str], req: &Request, b: &Value) -> Option<Out> {
@@ -652,6 +719,11 @@ impl Server {
             }
             ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
+
+            // Setup (programmer). This build reads the patch, groups and palettes; editing them is in the Node build.
+            ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": self.prog_token.is_some()})),
+            ("GET", ["setup", id, "rig"]) => { let c = lock(&self.core); match self.setup_rig(&c, id) { Some(r) => ok(r), None => return Some(Err(format!("Unknown space: {}", id))) } }
+            ("POST", ["setup", _, ..]) => ok(json!({"ok": false, "message": "Patch, group and palette editing runs on the Node build of the controller. This Rust build plays them but can't edit them yet."})),
 
             ("POST", ["spaces", id, "fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", json!(id)), ("look", b["look"].clone()), ("fade", b["fade"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "onair"]) => return sub(cmd(vec![("op", json!("onair")), ("space", json!(id)), ("on", json!(truthy(&b["on"]))), ("source", json!("panel")), ("by", by("panel"))])),

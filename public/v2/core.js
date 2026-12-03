@@ -1,7 +1,9 @@
 // KGOLX panel v2: shared shell for every Studio design.
 // The Studio control page is the main page (it goes into the control rooms), with a view switch:
 // TILES (default), RUNDOWN, STREAM DECK, all over the same live state; each panel remembers its view.
-// B studios, Edit Levels, sACN, Setup and Log sit behind the nav. A view file sets LX.designs.<id> = (root, lx) => {...}.
+// Operators see Studio, B Studios and Log. Edit, Patch, Groups, Palettes, sACN and Setup are for the programmer:
+// they are not on the operator nav at all, open only from /setup with the programmer key (the controller checks
+// the key on every Setup and look-editing call, not just the screens). A view file sets LX.designs.<id> = (root, lx) => {...}.
 // Talks to the controller over HTTP + WebSocket, or to window.LX_BACKEND in the demo build.
 (() => {
   const $ = (s, el = document) => el.querySelector(s);
@@ -32,22 +34,29 @@
     return {
       demo: false,
       async call(method, path, body) {
-        const r = await fetch(path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+        const key = window.LX?.prog?.key;
+        const r = await fetch(path, { method, headers: { 'content-type': 'application/json', ...(key ? { 'x-lx-programmer': key } : {}) }, body: body ? JSON.stringify(body) : undefined });
         const ct = r.headers.get('content-type') || '';
-        return ct.includes('json') ? r.json() : r.text();
+        const out = ct.includes('json') ? await r.json() : await r.text();
+        if (r.status === 403 && out && out.programmer === false && window.LX?.prog?.ok) window.LX.lockProgrammer(out.message);
+        return out;
       },
       onMessage(f) { listeners.push(f); },
     };
   })();
   const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+  const session = { get(k) { try { return sessionStorage.getItem(k); } catch { return null; } }, set(k, v) { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch {} } };
+  // Programmer mode: entered only from /setup (or a page built for it); the key lives for this browser tab only.
+  const progEntry = document.body?.dataset.mode === 'programmer' || /\/setup\/?$/.test(location.pathname) || location.hash === '#setup';
 
   // ---------- state ----------
   const lx = {
     $, h, backend, store,
     state: null, levels: {}, health: {}, connected: true, events: [],
-    page: document.body?.dataset.start || store.get('lx2.page') || 'studio',
+    page: document.body?.dataset.start || (progEntry ? 'unlock' : store.get('lx2.page')) || 'studio', // /setup opens on the unlock page
     view: document.body?.dataset.view || store.get('lx2.view') || 'touch',
     designs: {},
+    prog: { entry: progEntry, key: progEntry ? session.get('lx2.prog') : null, ok: !!(backend.demo && progEntry) },
     get studio() { return lx.state?.spaces.find(s => s.id === 'main') || lx.state?.spaces[0]; },
     space: id => lx.state?.spaces.find(s => s.id === id),
     label(S, name) { return S?.looks.find(l => l.name === name)?.label || name; },
@@ -57,7 +66,8 @@
   lx.addPage = (id, label, fn, opts = {}) => { pages[id] = { id, label, fn, ...opts }; };
 
   backend.onMessage(m => {
-    if (m.type === 'state') { lx.state = m.state; lx.connected = true; schedule(); }
+    if (m.type === 'rig') { lx.rigTag = (lx.rigTag || 0) + 1; lx.onRig?.forEach(f => f(m)); schedule(); }
+    else if (m.type === 'state') { lx.state = m.state; lx.connected = true; schedule(); }
     else if (m.type === 'levels') { lx.levels = m.spaces; pages[lx.page]?.onLevels?.(); }
     else if (m.type === 'event') { lx.events.push(m.event); if (lx.events.length > 400) lx.events.shift(); if (lx.page === 'log') schedule(); }
     else if (m.type === 'disconnected') { lx.connected = false; schedule(); }
@@ -101,20 +111,34 @@
   lx.blackout = async space => { if (await lx.confirm(`${lx.space(space)?.name || space}: BLACKOUT?`, 'BLACKOUT')) lx.fire(space, 'off'); };
 
   // ---------- shell ----------
-  const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['sacn', 'sACN'], ['setup', 'SETUP'], ['log', 'LOG']];
+  const NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['log', 'LOG']];
+  const PROG_NAV = [['studio', 'STUDIO'], ['spaces', 'B STUDIOS'], ['edit', 'EDIT'], ['patch', 'PATCH'], ['groups', 'GROUPS'], ['palettes', 'PALETTES'], ['sacn', 'sACN'], ['setup', 'CONFIG'], ['log', 'LOG']];
+  const PROG_PAGES = new Set(['edit', 'patch', 'groups', 'palettes', 'sacn', 'setup']);
+  lx.lockProgrammer = (msg) => {
+    if (backend.demo) return;
+    if (lx.page === 'edit') pages.edit.leave?.();
+    lx.prog.ok = false; lx.prog.key = null; session.set('lx2.prog', null); built = false;
+    if (msg) lx.toast(String(msg).toUpperCase(), true);
+    go(lx.prog.entry ? 'unlock' : 'studio');
+  };
   let built = false;
   function build() {
     const title = lx.state?.panel?.title || lx.state?.controller || 'KGOLX';
+    const nav = lx.prog.ok ? PROG_NAV : NAV;
     document.body.replaceChildren(
       h('div', { id: 'top' },
         h('span', { class: 'brand' }, title),
         h('span', { class: 'stn' }, lx.state?.station?.name || ''),
-        h('nav', { id: 'nav' }, NAV.map(([id, l]) => h('button', { 'data-p': id, onclick: () => go(id) }, l))),
+        h('nav', { id: 'nav' }, nav.map(([id, l]) => h('button', { 'data-p': id, onclick: () => go(id) }, l)),
+          lx.prog.ok && !backend.demo ? h('button', { class: 'lock', title: 'Leave programmer mode on this tab', onclick: () => lx.lockProgrammer() }, 'LOCK') : null),
         h('div', { id: 'stat' }),
+        lx.prog.ok ? h('span', { id: 'prog', title: 'Programmer mode: Setup screens open on this tab' }, 'PROGRAMMER') : null,
         backend.demo ? h('span', { id: 'demo' }, 'DEMO') : null),
       h('div', { id: 'page' }));
     built = true;
   }
+  // Check a saved programmer key once on load (a /setup tab that was already unlocked).
+  if (lx.prog.entry && lx.prog.key && !backend.demo) backend.call('GET', '/api/setup/whoami').then(r => { lx.prog.ok = !!r?.programmer; if (!lx.prog.ok) session.set('lx2.prog', null); built = false; schedule(); });
   function go(id) { if (lx.page === 'edit' && id !== 'edit') pages.edit.leave?.(); lx.page = id; store.set('lx2.page', id); const r = $('#page'); if (r) { delete r.dataset.u; delete r.dataset.p; delete r.dataset.v; } render(true); }
   lx.go = go;
   function renderStat() {
@@ -133,6 +157,8 @@
     if (!lx.state) return;
     if (!built) build();
     for (const b of document.querySelectorAll('#nav button')) b.classList.toggle('sel', b.dataset.p === lx.page);
+    if (PROG_PAGES.has(lx.page) && !lx.prog.ok) lx.page = lx.prog.entry ? 'unlock' : 'studio';
+    if (lx.page === 'unlock' && (lx.prog.ok || !lx.prog.entry)) lx.page = lx.prog.ok ? (document.body?.dataset.start || 'patch') : 'studio';
     const pg = pages[lx.page] || pages.studio;
     const root = $('#page');
     if (force || root.dataset.p !== pg.id) { root.dataset.p = pg.id; root.replaceChildren(); pg.mount?.(root); }
@@ -620,6 +646,51 @@
               }));
           })) : h('div', { class: 'mut', style: { marginTop: '10px', fontSize: '11px' } }, 'SELECT A GROUP FOR FIXTURE PARAMETERS');
   }
+  // ---------- palettes in Edit: apply an intensity, colour or preset palette to the selected groups ----------
+  // The look stores a reference ({group: {cp: "15"}}), so changing the palette later changes every look using it.
+  const PK = [['ip', 'IP', 'INTENSITY'], ['cp', 'CP', 'COLOUR'], ['pr', 'PR', 'PRESET']];
+  ed.palKind = 'cp';
+  async function loadPalettes(id) { const r = await backend.call('GET', `/api/setup/${id}/rig`).catch(() => null); if (id === ed.palsFor) { ed.pals = r && r.palettes ? r.palettes : {}; ed.palRig = r && r.fixtures ? r : null; schedule(); } }
+  // Does a palette hold values for any of these fixtures? (Eos palettes are often recorded for a few fixtures only.)
+  const palFits = (p, fx) => !fx || p.level != null || Object.keys(p.all || {}).length > 0 || fx.some(f => p.byType?.[f[1]] || p.byFixture?.[f[0]]);
+  (lx.onRig ||= []).push(m => { if (!ed.space || (m.space && m.space !== ed.space)) return; ed.palsFor = null; loadPatch(ed.space).then(schedule); });
+  function selectedGroups(groups) {
+    if (ed.gsel?.size && ed.glist) return ed.glist.filter(e => ed.gsel.has(e.key)).flatMap(e => e.ids);
+    if (!ed.group) return [];
+    const e = entries(groups).find(x => x.ids.includes(ed.group));
+    return e ? e.ids : [ed.group];
+  }
+  function paletteStrip(groups) {
+    if (ed.palsFor !== ed.space) { ed.palsFor = ed.space; ed.pals = null; loadPalettes(ed.space); }
+    if (!ed.pals) return null;
+    const kinds = PK.filter(([k]) => Object.keys(ed.pals[k] || {}).length);
+    if (!kinds.length) return null;
+    if (!kinds.some(([k]) => k === ed.palKind)) ed.palKind = kinds[0][0];
+    const sel = selectedGroups(groups);
+    const refs = ed.def.palettes || {};
+    const cur = sel.map(g => refs[g]?.[ed.palKind]).filter(x => x != null);
+    const apply = id => {
+      if (!sel.length) return lx.toast('SELECT A GROUP FIRST', true);
+      ed.def.palettes = { ...(ed.def.palettes || {}) };
+      for (const g of sel) {
+        const r = { ...(ed.def.palettes[g] || {}) };
+        if (id == null) delete r[ed.palKind]; else r[ed.palKind] = id;
+        if (Object.keys(r).length) ed.def.palettes[g] = r; else delete ed.def.palettes[g];
+      }
+      ed.dirty = true; pushPreview(); schedule(); markModified();
+    };
+    const list = Object.entries(ed.pals[ed.palKind] || {}).sort((a, b) => Number(a[0]) - Number(b[0]));
+    const chs = new Set(sel.flatMap(g => ed.palRig?.groups?.[g]?.fixtures || []));
+    const fx = sel.length && ed.palRig ? ed.palRig.fixtures.filter(f => chs.has(f[0])) : null;
+    const used = Object.entries(refs).filter(([, r]) => r && Object.keys(r).length);
+    return h('div', { class: 'palstrip' },
+      h('div', { class: 'hd' }, 'PALETTES', h('span', { class: 'r' }, sel.length ? `→ ${sel.map(g => (ed.patch?.groups?.[g]?.label || g)).join(', ').toUpperCase()}` : 'SELECT A GROUP')),
+      h('div', { class: 'row' }, h('div', { class: 'seg' }, kinds.map(([k, s]) => h('button', { class: ed.palKind === k ? 'sel' : '', onclick: () => { ed.palKind = k; schedule(); } }, s))),
+        h('button', { disabled: !cur.length, onclick: () => apply(null) }, `CLEAR ${PK.find(x => x[0] === ed.palKind)[1]}`)),
+      h('div', { class: 'pals' }, list.map(([id, p]) => h('button', { class: (cur.includes(id) ? 'sel' : '') + (palFits(p, fx) ? '' : ' na'), title: palFits(p, fx) ? p.label : `${p.label || ''}: no values recorded for these fixtures`, onclick: () => apply(id) },
+        h('b', {}, `${PK.find(x => x[0] === ed.palKind)[1]} ${id}`), h('span', {}, p.label || '')))),
+      used.length ? h('div', { class: 'mut', style: { fontSize: '11px', marginTop: '6px' } }, 'IN THIS LOOK: ', used.map(([g, r]) => `${(ed.patch?.groups?.[g]?.label || g).toUpperCase()} ${Object.entries(r).map(([k, v]) => `${k.toUpperCase()} ${v}`).join(' ')}`).join(' · ')) : null);
+  }
   lx.addPage('edit', 'EDIT', (root) => {
     if (!ed.space) { ed.space = lx.studio.id; loadPatch(ed.space).then(() => loadLook(lx.studio.look && lx.studio.look !== 'off' ? lx.studio.look : null)).then(schedule); }
     const S = lx.space(ed.space);
@@ -664,7 +735,7 @@
         ed.look && ed.firing && ed.firing.look === ed.look ? h('div', { id: 'fbar', class: `fbar ${ed.firing.state}` }, h('i', { style: { width: `${(fireP(ed.firing) * 100).toFixed(1)}%` } }),
           h('span', {}, ed.firing.state === 'arm' ? 'FIRING…' : ed.firing.state === 'done' ? `LIVE v${ed.firing.version ?? ''}` : 'FADING')) : null,
         h('div', { class: 'ehint' }, h('b', {}, 'PREVIEW'), ' unrecorded edits on output, off air only · ', h('b', {}, 'UPDATE / RECORD'), ' save the look · ', h('b', {}, 'FIRE'), ' send the recorded look to output'),
-        groupArea(groups), paramBlock(fx)),
+        groupArea(groups), paletteStrip(groups), paramBlock(fx)),
       h('div', { class: 'col' },
         h('div', { class: 'panel form' },
           h('div', { class: 'hd' }, 'RECORD NEW'),
@@ -759,6 +830,25 @@
           h('div', { class: 'dim m', style: { fontSize: '11px' } }, kind.toUpperCase()),
           h('table', { class: 't' }, h('tbody', {}, Object.entries(map || {}).filter(([k]) => !k.startsWith('_')).slice(0, 60).map(([k, v]) =>
             h('tr', {}, h('td', {}, k), h('td', { class: 'dim' }, typeof v === 'string' ? v : JSON.stringify(v)))))))))));
+  });
+
+  // ---------- UNLOCK (programmer key, /setup only) ----------
+  lx.addPage('unlock', 'SETUP', (root) => {
+    if (root.dataset.v === 'u') return;
+    root.dataset.v = 'u';
+    const k = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'programmer key', style: { width: '260px' } });
+    const msg = h('div', { class: 'mut', style: { fontSize: '11px', minHeight: '14px' } }, '');
+    const tryKey = async () => {
+      lx.prog.key = k.value; const r = await backend.call('GET', '/api/setup/whoami').catch(() => null);
+      if (r?.programmer) { lx.prog.ok = true; session.set('lx2.prog', k.value); built = false; go(document.body?.dataset.start || 'patch'); }
+      else { lx.prog.key = null; msg.textContent = r?.enabled === false ? 'SETUP IS OFF ON THIS CONTROLLER (NO PROGRAMMER KEY SET)' : 'WRONG KEY'; }
+    };
+    k.onkeydown = e => { if (e.key === 'Enter') tryKey(); };
+    root.replaceChildren(h('div', { class: 'pad', style: { maxWidth: '420px' } }, h('div', { class: 'panel form' },
+      h('div', { class: 'hd' }, 'PROGRAMMER SETUP'),
+      h('div', { class: 'dim', style: { fontSize: '12px' } }, 'Patch, groups, palettes, look editing and config. Operators use the Studio page.'),
+      k, h('button', { class: 'on', onclick: tryKey }, 'UNLOCK'), msg)));
+    setTimeout(() => k.focus(), 0);
   });
 
   // ---------- LOG ----------

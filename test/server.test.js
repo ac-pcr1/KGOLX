@@ -14,13 +14,15 @@ const HTTP = 18080, RT = 17788, CL = 17789;
 const base = `http://127.0.0.1:${HTTP}`;
 let proc, dataDir;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const post = (p, b = {}) => fetch(base + p, { method: 'POST', body: JSON.stringify(b) }).then(r => r.json());
-const get = p => fetch(base + p).then(r => r.json());
+const KEY = 'test-programmer-key';
+const post = (p, b = {}, key = KEY) => fetch(base + p, { method: 'POST', headers: key ? { 'x-lx-programmer': key } : {}, body: JSON.stringify(b) }).then(r => r.json());
+const get = (p, key = KEY) => fetch(base + p, { headers: key ? { 'x-lx-programmer': key } : {} }).then(r => r.json());
+const status = (p, method = 'GET', key = null) => fetch(base + p, { method, headers: key ? { 'x-lx-programmer': key } : {}, ...(method === 'POST' ? { body: '{}' } : {}) }).then(r => r.status);
 const ROOT = new URL('..', import.meta.url).pathname;
 
 before(async () => {
   dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lx-'));
-  proc = spawn(process.execPath, ['src/server.js', `--port=${HTTP}`, `--rosstalk=${RT}`, `--closures=${CL}`, `--data=${dataDir}`, '--unicast=127.0.0.1'], { cwd: ROOT, stdio: 'pipe' });
+  proc = spawn(process.execPath, ['src/server.js', `--port=${HTTP}`, `--rosstalk=${RT}`, `--closures=${CL}`, `--data=${dataDir}`, '--unicast=127.0.0.1', `--programmer-token=${KEY}`], { cwd: ROOT, stdio: 'pipe' });
   for (let i = 0; i < 50; i++) { try { await get('/api/state'); return; } catch { await sleep(100); } }
   throw new Error('server did not start');
 });
@@ -243,4 +245,56 @@ test('two copies: the follower passes commands on, takes over when the leader di
   } finally {
     procA.kill('SIGKILL'); procB.kill('SIGKILL');
   }
+});
+
+test('Setup is programmer only: the server refuses patch, look editing and config without the key', async () => {
+  assert.equal((await get('/api/setup/whoami', null)).programmer, false);
+  assert.equal((await get('/api/setup/whoami')).programmer, true);
+  assert.equal(await status('/api/setup/main/rig'), 403);
+  assert.equal(await status('/api/config'), 403);
+  assert.equal(await status('/api/setup/main/addFixture', 'POST'), 403);
+  assert.equal(await status('/api/spaces/interview/looks/standard/save', 'POST'), 403);
+  assert.equal(await status('/api/spaces/interview/preview', 'POST'), 403);
+  assert.equal(await status('/api/setup/main/rig', 'GET', 'wrong'), 403);
+  // operators keep the Studio: firing a look needs no key
+  assert.equal((await post('/api/spaces/interview/fire', { look: 'standard' }, null)).ok, true);
+});
+
+test('Patch, groups and palettes: edits reach the output, the saved rig and the KGO 3D link', async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${HTTP}/ws`);
+  const msgs = [];
+  ws.onmessage = e => msgs.push(JSON.parse(e.data));
+  await new Promise(r => (ws.onopen = r));
+  ws.send(JSON.stringify({ type: 'subscribe', patch: true }));
+  await sleep(200);
+  const rig = await get('/api/setup/main/rig');
+  assert.ok(rig.fixtures.length > 600 && rig.palettes.cp, 'the Eos patch and palettes are there');
+  assert.ok(Object.values(rig.profiles).some(t => t.unconfirmed), 'library profiles are marked unconfirmed');
+  // overlap is refused
+  const clash = await post('/api/setup/main/addFixture', { channel: 9100, type: '70686', universe: 2, address: 1 });
+  assert.equal(clash.ok, false); assert.match(clash.message, /already used/);
+  const add = await post('/api/setup/main/addFixture', { channel: 9100, type: '70686', universe: 4, address: 480, label: 'Test cube', count: 2 });
+  assert.equal(add.ok, true, add.message); assert.deepEqual(add.added, [9100, 9101]);
+  const g = await post('/api/setup/main/createGroup', { label: 'Test cubes', channels: '9100-9101' });
+  assert.equal(g.ok, true, g.message);
+  const cp = await post('/api/setup/main/savePalette', { kind: 'cp', id: '900', label: 'Test blue', all: { Red: 0, Green: 0, Blue: 100, White: 0 } });
+  assert.equal(cp.ok, true, cp.message);
+  await post('/api/spaces/main/looks/cubes/save', { def: { label: 'Cubes', groups: { test_cubes: 100 }, palettes: { test_cubes: { cp: '900' } }, fade: 0 } });
+  await sleep(300);
+  const patch = msgs.filter(m => m.type === 'patch').at(-1);
+  assert.ok(patch.spaces.main.fixtures.some(f => f[0] === 9100), 'the 3D link got the new fixture');
+  assert.ok(patch.spaces.main.groups.test_cubes, 'and the new group');
+  const r = await new Promise(res => { ws.onmessage = e => { const m = JSON.parse(e.data); if (m.type === 'render') res(m); }; ws.send(JSON.stringify({ type: 'render', space: 'main', look: 'cubes' })); });
+  const u4 = Buffer.from(r.universes[4].data, 'base64');
+  assert.deepEqual([...u4.subarray(479, 483)], [0, 0, 255, 0], 'blue from the colour palette at full');
+  const chk = await post('/api/setup/main/check/deleteFixture', { args: { channel: 9100 } });
+  assert.deepEqual(chk.groups, ['test_cubes']);
+  const del = await post('/api/setup/main/deleteFixture', { channel: 9100 });
+  assert.equal(del.ok, true);
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'rig.json'), 'utf8'));
+  assert.ok(saved.main.fixtures.some(f => f[0] === 9101) && !saved.main.fixtures.some(f => f[0] === 9100));
+  const reset = await post('/api/setup/main/reset', {});
+  assert.equal(reset.ok, true);
+  assert.equal((await get('/api/setup/main/rig')).edited, false);
+  ws.close();
 });

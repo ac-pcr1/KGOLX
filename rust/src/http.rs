@@ -11,6 +11,8 @@ pub struct Request {
     pub query: Vec<(String, String)>,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// the caller's address, for counting wrong programmer keys
+    pub peer: String,
 }
 
 impl Request {
@@ -77,7 +79,7 @@ pub fn read_request(r: &mut BufReader<TcpStream>) -> std::io::Result<Option<Requ
         if let Some((k, v)) = h.split_once(':') { headers.push((k.trim().to_string(), v.trim().to_string())); }
     }
     let (path, query) = match target.split_once('?') { Some((p, q)) => (p.to_string(), parse_query(q)), None => (target.clone(), vec![]) };
-    let mut req = Request { method, path: url_decode(&path), query, headers, body: vec![] };
+    let mut req = Request { method, path: url_decode(&path), query, headers, body: vec![], peer: String::new() };
     if let Some(n) = req.header("content-length").and_then(|v| v.parse::<usize>().ok()) {
         if n > 1_000_000 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Body too large")); }
         let mut body = vec![0u8; n];

@@ -131,3 +131,19 @@ mod tests {
         assert_eq!(num(85.5).to_string(), "85.5");
     }
 }
+
+/// [1, 2, 3, 6] -> "1-3,6"
+pub fn spec_of(list: &[u16]) -> String {
+    let mut a: Vec<u16> = list.to_vec();
+    a.sort_unstable();
+    a.dedup();
+    let mut out: Vec<String> = vec![];
+    let mut i = 0;
+    while i < a.len() {
+        let mut j = i;
+        while j + 1 < a.len() && a[j + 1] == a[j] + 1 { j += 1; }
+        out.push(if j > i { format!("{}-{}", a[i], a[j]) } else { a[i].to_string() });
+        i = j + 1;
+    }
+    out.join(",")
+}
