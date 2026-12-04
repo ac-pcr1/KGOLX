@@ -232,7 +232,7 @@ test('a copy that starts with no peer answering leads after the grace time with 
 });
 
 // ---------- station profiles ----------
-const kfsn = JSON.parse(fs.readFileSync(new URL('../config/stations/kfsn.json', import.meta.url)));
+const kfsn = JSON.parse(fs.readFileSync(new URL('../stations/kfsn/station.json', import.meta.url)));
 
 test('KFSN: two copies fail over the same way, mid-hit, with KFSN universes', async () => {
   const r = rig(kfsn);

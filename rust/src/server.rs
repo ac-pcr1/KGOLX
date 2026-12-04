@@ -6,7 +6,7 @@ use crate::http::{post_json, read_request, write_response, Request};
 use crate::peer::{Peer, Settings, Submit};
 use crate::sacn::{SacnReceiver, SacnSender};
 use crate::station::{default_hit_space, simulation_start};
-use crate::util::{b64_encode, now_ms, num, truthy};
+use crate::util::{b64_encode, iso, now_ms, num, truthy};
 use crate::ws::{self, Hub};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -38,6 +38,7 @@ pub struct Server {
     hub: Hub,
     root: PathBuf,
     raw: Value,
+    logo_file: Option<PathBuf>,
     station_id: String,
     node: String,
     peer_url: Option<String>,
@@ -50,7 +51,16 @@ pub struct Server {
     started: f64,
     level_seq: AtomicU64,
     looks_file: PathBuf,
+    rig_file: PathBuf,
     state_file: PathBuf,
+    /// Programmer sessions (x-lx-programmer) from unlocking Setup with the shared PIN: token -> expiry.
+    sessions: Mutex<HashMap<String, f64>>,
+    prog_timeout_ms: f64,
+    bad_pins: Mutex<HashMap<String, Vec<f64>>>,
+    dials: Mutex<HashMap<String, usize>>,
+    /// TSL UMD tally to the multiviewer (None with --no-tsl). Only the leading copy sends.
+    tsl: Mutex<Option<crate::tsl::TslOut>>,
+    tsl_on: bool,
 }
 
 type Out = Result<Reply, String>;
@@ -66,10 +76,10 @@ pub fn parse_args(argv: &[String]) -> HashMap<String, String> {
     }).collect()
 }
 
-/// The project folder (config/, public/, data/): --root, LX_ROOT, next to the binary, the working folder, or the build folder.
+/// The project folder (stations/, public/, config/): --root, LX_ROOT, next to the binary, the working folder, or the build folder.
 fn find_root(args: &HashMap<String, String>) -> PathBuf {
     if let Some(r) = args.get("root").cloned().or_else(|| std::env::var("LX_ROOT").ok()) { return PathBuf::from(r); }
-    let looks_right = |p: &Path| p.join("config/stations").is_dir() && p.join("public").is_dir();
+    let looks_right = |p: &Path| (p.join("stations").is_dir() || p.join("config/stations").is_dir()) && p.join("public").is_dir();
     let mut tries: Vec<PathBuf> = vec![];
     if let Ok(exe) = std::env::current_exe() { tries.extend(exe.ancestors().skip(1).map(|p| p.to_path_buf())); }
     if let Ok(cwd) = std::env::current_dir() { tries.extend(cwd.ancestors().map(|p| p.to_path_buf())); }
@@ -93,32 +103,35 @@ pub fn run(argv: Vec<String>) -> i32 {
     let arg = |k: &str| args.get(k).filter(|v| v.as_str() != "true").cloned();
     let flag = |k: &str| args.contains_key(k);
     let root = find_root(&args);
-    let stations_dir = root.join("config/stations");
+    use crate::stations::{station_ids, default_station, station_dir, station_file, data_dir_for, brand_file};
+    let have = || { let v = station_ids(&root); if v.is_empty() { "none".to_string() } else { v.join(", ") } };
 
-    // ---------- station file ----------
-    let station_arg = arg("station").or_else(|| std::env::var("LX_STATION").ok()).unwrap_or_else(|| "kgo".into());
+    // ---------- station file: stations/<id>/station.json (see src/stations.rs) ----------
+    let station_arg = arg("station").or_else(|| default_station(&root, std::env::var("LX_STATION").ok()));
+    if station_arg.is_none() && arg("config").is_none() {
+        eprintln!("Say which station to run: --station=<id> (stations here: {}), or put its id in stations/default", have());
+        return 2;
+    }
+    let station_arg = station_arg.unwrap_or_else(|| "default".into());
     if station_arg.is_empty() || !station_arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
         eprintln!("Bad --station name: {}", station_arg);
         return 2;
     }
-    let config_path = arg("config").map(PathBuf::from).unwrap_or_else(|| stations_dir.join(format!("{}.json", station_arg.to_lowercase())));
+    let config_path = arg("config").map(PathBuf::from).unwrap_or_else(|| station_file(&root, &station_arg));
     let raw: Value = match fs::read_to_string(&config_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
         Ok(v) => v,
-        Err(e) => {
-            let mut have: Vec<String> = fs::read_dir(&stations_dir).map(|d| d.filter_map(|x| x.ok())
-                .map(|x| x.file_name().to_string_lossy().to_string()).filter(|f| f.ends_with(".json"))
-                .map(|f| f.trim_end_matches(".json").to_string()).collect()).unwrap_or_default();
-            have.sort();
-            eprintln!("Cannot read station file {}: {}\nStations here: {}", config_path.display(), e, if have.is_empty() { "none".into() } else { have.join(", ") });
-            return 2;
-        }
+        Err(e) => { eprintln!("Cannot read station file {}: {}\nStations here: {}", config_path.display(), e, have()); return 2; }
     };
+    // The station's own folder (its logo). A --config file that isn't a station.json uses the station folder by name.
+    let station_home = if config_path.file_name().map(|n| n == "station.json").unwrap_or(false) { config_path.parent().map(PathBuf::from).unwrap_or_default() } else { station_dir(&root, &station_arg) };
+    let logo_file = brand_file(&station_home, raw.pointer("/product/logo").and_then(|v| v.as_str()));
     let config = match from_value(raw.clone()) { Ok(c) => c, Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; } };
     let ctl = config.controller.clone();
     let station_id = raw["station"]["id"].as_str().map(String::from).unwrap_or_else(|| station_arg.to_lowercase());
-    let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| root.join("data").join(&station_id));
+    let data_dir = arg("data").map(PathBuf::from).unwrap_or_else(|| data_dir_for(&root, &station_id));
     if let Err(e) = fs::create_dir_all(&data_dir) { eprintln!("Cannot make data folder {}: {}", data_dir.display(), e); return 2; }
     let looks_file = data_dir.join("looks.json");
+    let rig_file = data_dir.join("rig.json"); // patch, group and palette edits from the Setup screens
     let log_path = data_dir.join("events.log");
     let state_file = data_dir.join("state.json");
     let http_port: u16 = arg("port").and_then(|p| p.parse().ok()).or(ctl.http_port).unwrap_or(8080);
@@ -129,6 +142,11 @@ pub fn run(argv: Vec<String>) -> i32 {
         return 2;
     }
     let token = arg("token").or_else(|| std::env::var("LX_TOKEN").ok()).filter(|t| !t.is_empty());
+    // Programmer access: Setup and look editing unlock with one shared PIN, set on the Setup page the first time
+    // (or with --programmer-pin when none is set). --clear-programmer-pin forgets it. Running the show needs none.
+    let prog_timeout_ms = arg("programmer-timeout").and_then(|t| t.parse::<f64>().ok()).unwrap_or(30.0).max(1.0) * 60000.0;
+    let seed_pin = arg("programmer-pin").filter(|p| p != "true");
+    if let Some(p) = &seed_pin { if !crate::access::pin_shape(p) { eprintln!("--programmer-pin must be 4 to 12 characters with no spaces"); return 2; } }
     let sim = flag("sim");
     let bind_host = arg("host").unwrap_or_else(|| "0.0.0.0".into());
 
@@ -140,13 +158,22 @@ pub fn run(argv: Vec<String>) -> i32 {
         Err(e) => { eprintln!("{}: {}", config_path.display(), e); return 2; }
     };
     for w in &engine.warnings { eprintln!("Station file warning: {}", w); }
+    if logo_file.is_some() { engine.product["logo"] = json!("/brand/logo"); }
+    // Fixture profiles offered on the Patch screen: the shared library and any the station keeps for itself.
+    engine.library = crate::rigedit::load_library(&root.join("config/fixtures"), "config/fixtures");
+    let own = station_home.join("fixtures");
+    let own_label = own.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| own.to_string_lossy().to_string());
+    for (k, v) in crate::rigedit::load_library(&own, &own_label) { engine.library.insert(k, v); }
+    if let Some(r) = fs::read_to_string(&rig_file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) { engine.load_rig(&r); }
+    if flag("clear-programmer-pin") && engine.programmer_access().is_some() { let _ = engine.set_programmer_pin(None, "startup"); }
+    else if let Some(p) = &seed_pin { if engine.programmer_access().is_none() { let _ = engine.set_programmer_pin(Some(&crate::access::pin_record(p)), "startup"); } }
     let settings = Settings::from(&ctl.redundancy);
     let peer = Peer::new(&node, &mut engine, raw.get("triggers").cloned().unwrap_or(json!({})), peer_url.is_none(), settings.clone(), persisted);
     let universes: Vec<u16> = engine.spaces.values().flat_map(|s| s.universes.clone()).collect::<BTreeSet<_>>().into_iter().collect();
 
     // ---------- sACN ----------
     let (sender, receiver) = if flag("no-sacn") { (None, None) } else {
-        let base = ctl.sacn.source_name.clone().unwrap_or_else(|| "LX".into());
+        let base = ctl.sacn.source_name.clone().unwrap_or_else(|| engine.product["name"].as_str().unwrap_or("LX").to_string());
         let base = base.strip_suffix("-Primary").unwrap_or(&base).to_string();
         let unicast = arg("unicast").and_then(|a| a.parse::<Ipv4Addr>().ok());
         let iface = arg("iface").and_then(|a| a.parse::<Ipv4Addr>().ok());
@@ -161,9 +188,10 @@ pub fn run(argv: Vec<String>) -> i32 {
     let log = OpenOptions::new().create(true).append(true).open(&log_path).ok();
     let server = Arc::new(Server {
         core: Mutex::new(Core { e: engine, p: peer, recent: VecDeque::new(), health, state_dirty: true, log }),
-        hub: Hub::new(), root: root.clone(), raw: raw.clone(), station_id: station_id.clone(), node: node.clone(),
+        hub: Hub::new(), root: root.clone(), raw: raw.clone(), logo_file: logo_file.clone(), station_id: station_id.clone(), node: node.clone(),
         peer_url: peer_url.clone(), token, sender: Mutex::new(sender), receiver, universes: universes.clone(),
-        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, state_file,
+        hit_space: default_hit_space(&raw), settings, started: now_ms(), level_seq: AtomicU64::new(0), looks_file, rig_file, state_file, sessions: Mutex::new(HashMap::new()), prog_timeout_ms, bad_pins: Mutex::new(HashMap::new()), dials: Mutex::new(HashMap::new()),
+        tsl: Mutex::new(if flag("no-tsl") { None } else { Some(crate::tsl::TslOut::new()) }), tsl_on: !flag("no-tsl"),
     });
 
     // ---------- inputs ----------
@@ -194,7 +222,8 @@ pub fn run(argv: Vec<String>) -> i32 {
 
     let rel = config_path.strip_prefix(&root).map(|p| p.display().to_string()).unwrap_or_else(|_| config_path.display().to_string());
     let (sname, role) = { let c = lock(&server.core); (c.e.station.1.clone(), c.p.role.clone()) };
-    println!("{} {} (Rust), station {} ({}), copy {}{}", ctl.name.clone().unwrap_or_else(|| "Lighting controller".into()), VERSION, sname, rel, node,
+    let pname = lock(&server.core).e.product["name"].as_str().unwrap_or("").to_string();
+    println!("{} {} (Rust), station {} ({}), copy {}{}", pname, VERSION, sname, rel, node,
         peer_url.as_ref().map(|p| format!(", peer {}", p)).unwrap_or_else(|| ", no peer".into()));
     println!("  Director panel   http://localhost:{}/", http_port);
     println!("  Output monitor   http://localhost:{}/monitor", http_port);
@@ -366,13 +395,87 @@ impl Server {
     }
 
     // ---------- feed messages ----------
+    fn space_patch(&self, c: &Core, id: &str) -> Option<Value> {
+        let sp = c.e.spaces.get(id)?;
+        let raw = c.e.rig_state.get(id).cloned().or_else(|| c.e.station_rig.get(id).cloned()).unwrap_or(json!({}));
+        let groups: Map<String, Value> = sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": if d.u == 0 { Value::Null } else { json!(d.u) }, "ch": d.ch, "label": sp.cfg.groups.get(g).and_then(|x| x.label.clone())}))).collect();
+        let looks: Vec<Value> = c.e.looks.get(id).map(|m| m.keys().map(|n| { let d = c.e.look_def(id, n); json!({"name": n, "label": d.and_then(|d| d.label.clone()).unwrap_or_else(|| n.clone()), "layer": d.and_then(|d| d.layer.clone())}) }).collect()).unwrap_or_default();
+        Some(json!({"id": id, "name": sp.cfg.name, "groups": groups, "fixtures": raw.get("fixtures").cloned().unwrap_or(json!([])), "fixtureTypes": raw.get("fixtureTypes").cloned().unwrap_or(json!({})),
+            "palettes": raw.get("palettes").cloned().unwrap_or(json!({})), "workLights": sp.cfg.work_lights.as_ref().map(|w| w.group.clone()), "looks": looks}))
+    }
+    /// Every space's patch, for visualizers that subscribed with patch: true.
+    fn patch_msg(&self, c: &Core) -> Value {
+        let ids: Vec<String> = c.e.spaces.keys().cloned().collect();
+        let spaces: Map<String, Value> = ids.iter().filter_map(|id| self.space_patch(c, id).map(|p| (id.clone(), p)))
+            .filter(|(_, p)| p["fixtures"].as_array().map(|a| !a.is_empty()).unwrap_or(false)).collect();
+        json!({"type": "patch", "station": c.e.station.0, "spaces": spaces})
+    }
+    /// Read-only status for anyone in the control room (no PIN): what each universe sends and who else is on it,
+    /// which copy leads, the inputs, the tally out and the trigger-to-look log.
+    fn status(&self, n: i64) -> Value {
+        let seen = self.receiver.as_ref().map(|r| r.seen()).unwrap_or(json!([]));
+        let source = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.source_name.clone());
+        let tsl = if self.tsl_on {
+            let st = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| Value::Object(t.status.clone())).unwrap_or(json!({}));
+            Some(st)
+        } else { None };
+        let (mut out, ps, leader) = {
+            let c = lock(&self.core);
+            let e = &c.e;
+            let st = e.state();
+            let outputs = e.outputs();
+            let pri = e.universe_priorities();
+            let mut us: Vec<u16> = pri.keys().filter_map(|k| k.parse().ok()).collect();
+            us.sort();
+            let me = source.unwrap_or_else(|| format!("{}-{}", e.product["name"].as_str().unwrap_or("LX"), self.node));
+            let universes: Vec<Value> = us.into_iter().map(|u| {
+                let mine = outputs.get(&u).map(|o| json!({"source": me, "priority": o.priority, "me": true}));
+                let others: Vec<Value> = seen.as_array().map(|a| a.iter().filter(|x| x["universes"].as_array().map(|l| l.iter().any(|v| v.as_u64() == Some(u as u64))).unwrap_or(false))
+                    .map(|x| json!({"source": x["sourceName"], "priority": x["priority"]})).collect()).unwrap_or_default();
+                let all: Vec<&Value> = mine.iter().chain(others.iter()).collect();
+                let top = all.iter().filter_map(|x| x["priority"].as_i64()).max();
+                let winners: Vec<String> = all.iter().filter(|x| x["priority"].as_i64() == top).map(|x| x["source"].as_str().unwrap_or("").to_string()).collect();
+                let winner = if winners.len() > 1 { json!(format!("{} (equal priority, receivers merge or pick one)", winners.join(" + "))) } else { winners.first().map(|w| json!(w)).unwrap_or(Value::Null) };
+                let mp = mine.as_ref().and_then(|m| m["priority"].as_i64());
+                let over: Vec<String> = match mp { Some(p) => others.iter().filter(|x| x["priority"].as_i64().unwrap_or(0) > p).map(|x| x["source"].as_str().unwrap_or("").to_string()).collect(), None => vec![] };
+                json!({"universe": u, "spaces": e.spaces.values().filter(|s| s.universes.contains(&u)).map(|s| s.cfg.name.clone()).collect::<Vec<_>>(),
+                    "setting": pri[&u.to_string()], "sending": mine, "others": others, "winner": winner,
+                    "warning": if over.is_empty() { Value::Null } else { json!(format!("{} outranks this controller", over.join(", "))) }})
+            }).collect();
+            let spaces: Vec<Value> = st["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
+                let id = s["id"].as_str().unwrap_or("");
+                let live = if truthy(&s["panic"]) { "Work light".to_string() }
+                    else if s["chase"].is_object() { format!("FX {}", s["chase"]["label"].as_str().unwrap_or("")) }
+                    else if s["look"].as_str().map(|l| !l.is_empty() && l != "off").unwrap_or(false) { s["lookLabel"].as_str().filter(|l| !l.is_empty()).or(s["look"].as_str()).unwrap_or("").to_string() }
+                    else { "Off".into() };
+                json!({"id": id, "name": s["name"], "live": live, "onAir": s["onAir"], "panic": s["panic"], "preview": truthy(&s["preview"]),
+                    "universes": e.spaces.get(id).map(|x| x.universes.clone()).unwrap_or_default(), "tsl": e.tsl_config(id)})
+            }).collect();
+            let ps = c.p.status(e.now());
+            let leader = e.output_role == "leader";
+            (json!({"ok": true, "product": st["product"], "station": st["station"], "node": self.node, "role": e.output_role, "peer": ps, "time": iso(now_ms()),
+                "spaces": spaces, "universes": universes,
+                "inputs": {"rosstalk": c.health.get("rosstalk").cloned().unwrap_or(Value::Null), "closures": c.health.get("closures").cloned().unwrap_or(Value::Null)},
+                "tsl": match &tsl { Some(t) => json!({"sending": leader, "destinations": t}), None => json!({"disabled": true}) },
+                "triggers": e.triggers(n, None), "triggersFrom": self.node}), ps, leader)
+        };
+        // a follower shows the leader's trigger log: the leader is the copy that ran them
+        if !leader && truthy(&ps["peer"]["ok"]) {
+            if let Some(url) = &self.peer_url {
+                if let Ok(t) = crate::http::get_json(url, &format!("/api/triggers?n={}", n), 400, self.token.as_deref()) {
+                    if t.is_array() { out["triggers"] = t; out["triggersFrom"] = ps["peer"]["node"].as_str().filter(|x| !x.is_empty()).map(|x| json!(x)).unwrap_or(json!("peer")); }
+                }
+            }
+        }
+        out
+    }
     fn hello(&self, c: &Core) -> Value {
         let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
             let id = s["id"].as_str().unwrap_or("");
-            let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": d.u, "ch": d.ch}))).collect()).unwrap_or_default();
+            let groups: Map<String, Value> = c.e.spaces.get(id).map(|sp| sp.groups.iter().map(|(g, d)| (g.clone(), json!({"u": if d.u == 0 { Value::Null } else { json!(d.u) }, "ch": d.ch}))).collect()).unwrap_or_default();
             json!({"id": id, "name": s["name"], "kind": s.get("kind").cloned().unwrap_or(Value::Null), "groups": groups, "cct": s.get("cct").cloned().unwrap_or(Value::Null)})
         }).collect();
-        json!({"type": "hello", "protocol": 1, "controller": c.e.ctl.name, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
+        json!({"type": "hello", "protocol": 1, "controller": c.e.product["name"], "product": c.e.product, "station": {"id": c.e.station.0, "name": c.e.station.1}, "version": VERSION,
             "role": c.p.role, "node": self.node, "spaces": spaces, "universes": self.universes})
     }
     fn levels(&self, c: &Core, with_universes: bool) -> Value {
@@ -413,18 +516,33 @@ impl Server {
     // ---------- main loop ----------
     fn main_loop(self: &Arc<Self>) {
         let (mut last_levels, mut last_state, mut last_force, mut last_eval) = (0.0, 0.0, 0.0, 0.0);
+        let (mut last_tsl, mut last_tsl_force) = (0.0, 0.0);
         loop {
             if STOP.load(Ordering::SeqCst) { self.shutdown(); return; }
             let t0 = std::time::Instant::now();
             let now = now_ms();
             let clients = !self.hub.is_empty();
             let any_u = clients && self.hub.any_universes();
-            let (outputs, events, levels, state, looks) = {
+            let (outputs, events, levels, state, looks, rig_msgs, tsl) = {
                 let mut g = lock(&self.core);
                 let c = &mut *g;
+                // TSL: the leading copy sends each space's live look to the multiviewer; the follower stays quiet so
+                // the multiviewer hears one source, and starts sending the moment it takes over.
+                let tsl = if self.tsl_on && now - last_tsl >= 100.0 {
+                    last_tsl = now;
+                    if c.e.output_role == "leader" { Some(tsl_targets(&c.e)) } else { None }
+                } else { None };
                 let changed = c.e.tick();
                 if now - last_eval >= 100.0 { last_eval = now; c.p.evaluate(&mut c.e); }
                 let events: Vec<Value> = c.e.logs.drain(..).collect();
+                // Rig edits: visualizers that asked for the patch get it again; panels are told to reload theirs.
+                let notes: Vec<Value> = c.e.rig_notes.drain(..).collect();
+                let rig_msgs: Vec<(Value, bool)> = if notes.is_empty() || !clients { vec![] } else {
+                    let mut v = vec![(self.patch_msg(c), true)];
+                    for n in notes { v.push((json!({"type": "rig", "space": n, "tag": c.e.looks_tag}), false)); }
+                    v
+                };
+                if !rig_msgs.is_empty() { c.state_dirty = true; }
                 for ev in &events {
                     if let Some(f) = c.log.as_mut() { let _ = writeln!(f, "{}", ev); }
                     c.recent.push_back(ev.clone());
@@ -434,6 +552,13 @@ impl Server {
                 c.e.changed = false;
                 c.p.role_changed = false;
                 let looks = if c.e.looks_dirty { c.e.looks_dirty = false; serde_json::to_string_pretty(&c.e.looks).ok() } else { None };
+                if c.e.rig_dirty {
+                    c.e.rig_dirty = false;
+                    if let Ok(r) = serde_json::to_string_pretty(&c.e.rig_state) {
+                        let tmp = self.rig_file.with_extension("json.tmp");
+                        if fs::write(&tmp, r).is_ok() { let _ = fs::rename(&tmp, &self.rig_file); }
+                    }
+                }
                 let levels = if clients && ((changed && now - last_levels >= 50.0) || now - last_levels >= 1000.0) {
                     last_levels = now;
                     Some((self.levels(c, false), if any_u { Some(self.levels(c, true)) } else { None }))
@@ -442,17 +567,23 @@ impl Server {
                     last_state = now; c.state_dirty = false;
                     Some(json!({"type": "state", "state": c.e.state()}))
                 } else { None };
-                (c.e.outputs(), events, levels, state, looks)
+                (c.e.outputs(), events, levels, state, looks, rig_msgs, tsl)
             };
             if let Some(s) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 let force = now - last_force > 1000.0;
                 s.send(&outputs, force);
                 if force { last_force = now; }
             }
+            if let Some(t) = tsl {
+                let force = now - last_tsl_force > 2000.0;
+                if force { last_tsl_force = now; }
+                if let Some(o) = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { o.send(&t, force); }
+            }
             if let Some(l) = looks {
                 let tmp = self.looks_file.with_extension("json.tmp");
                 if fs::write(&tmp, l).is_ok() { let _ = fs::rename(&tmp, &self.looks_file); }
             }
+            for (m, patch_only) in rig_msgs { self.hub.broadcast(&m, |o| !patch_only || o.patch); }
             for ev in events { self.hub.broadcast(&json!({"type": "event", "event": ev}), |o| o.events); }
             if let Some((plain, with_u)) = levels { self.hub.send_split(&plain, with_u.as_ref()); }
             if let Some(st) = state { self.hub.broadcast(&st, |_| true); }
@@ -479,10 +610,11 @@ impl Server {
         st.set_read_timeout(Some(Duration::from_secs(60))).ok();
         let Ok(rd) = st.try_clone() else { return };
         let mut reader = BufReader::new(rd);
+        let peer = st.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
         let mut w = st;
         loop {
             let req = match read_request(&mut reader) {
-                Ok(Some(r)) => r,
+                Ok(Some(mut r)) => { r.peer = peer.clone(); r }
                 Ok(None) => return,
                 Err(e) => { let _ = write_response(&mut w, 400, "application/json", json!({"ok": false, "message": e.to_string()}).to_string().as_bytes(), false, &[]); return; }
             };
@@ -511,9 +643,29 @@ impl Server {
                     me.hub.set_opts(id, |o| {
                         if let Some(v) = msg.get("universes") { o.universes = truthy(v); }
                         if let Some(v) = msg.get("events") { o.events = truthy(v); }
+                        // patch: true sends each space's patch once and turns universes on (see public/lx-fixtures.js)
+                        if msg.get("patch").map(truthy).unwrap_or(false) { o.universes = true; o.patch = true; }
                     });
+                    if msg.get("patch").map(truthy).unwrap_or(false) {
+                        let m = { let c = lock(&me.core); me.patch_msg(&c) };
+                        me.hub.send(id, &m);
+                    }
                     let wu = me.hub.opts(id).map(|o| o.universes).unwrap_or(false);
                     let m = { let c = lock(&me.core); me.levels(&c, wu) };
+                    me.hub.send(id, &m);
+                }
+                Some("render") => {
+                    // A look's levels without firing it: the 3D model previews a look this way, and nothing reaches the studio.
+                    let (sp, lk) = (msg["space"].as_str().unwrap_or("").to_string(), msg["look"].as_str().unwrap_or("").to_string());
+                    let m = {
+                        let c = lock(&me.core);
+                        match c.e.render_look(&sp, &lk) {
+                            Ok(u) => json!({"type": "render", "station": me.station_id, "space": sp, "look": lk,
+                                "label": c.e.look_def(&sp, &lk).and_then(|d| d.label.clone()).unwrap_or_else(|| lk.clone()),
+                                "universes": u.iter().map(|(k, a)| (k.to_string(), json!({"data": b64_encode(a)}))).collect::<Map<String, Value>>()}),
+                            Err(e) => json!({"type": "render", "space": sp, "look": lk, "error": e}),
+                        }
+                    };
                     me.hub.send(id, &m);
                 }
                 Some("ping") => me.hub.send(id, &json!({"type": "pong", "t": num(now_ms().floor())})),
@@ -530,16 +682,36 @@ impl Server {
     fn handle(&self, req: &Request) -> (u16, String, Vec<u8>, Vec<(&'static str, String)>) {
         let json_out = |code: u16, v: Value| (code, "application/json".to_string(), v.to_string().into_bytes(), vec![]);
         if req.method == "OPTIONS" {
-            return (204, "text/plain".into(), vec![], vec![("access-control-allow-headers", "content-type, authorization".into()), ("access-control-allow-methods", "GET, POST".into())]);
+            return (204, "text/plain".into(), vec![], vec![("access-control-allow-headers", "content-type, authorization, x-lx-programmer".into()), ("access-control-allow-methods", "GET, POST".into())]);
         }
         if let Some(rest) = req.path.strip_prefix("/api/") {
             let writes = req.method == "POST" || matches!(rest, "fire" | "onair" | "panic" | "release" | "trim" | "chase" | "chase/stop");
+            let programmer = self.is_programmer(req);
             if let Some(t) = &self.token {
-                let good = req.header("authorization") == Some(&format!("Bearer {}", t)) || req.q("token") == Some(t.as_str());
+                let good = programmer || req.header("authorization") == Some(&format!("Bearer {}", t)) || req.q("token") == Some(t.as_str());
                 if writes && !good { return json_out(401, json!({"ok": false, "message": "Token required"})); }
             }
             let seg: Vec<&str> = rest.split('/').collect();
-            let body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
+            // Programmer only: Setup (patch, groups, palettes), config, and editing looks. Operators fire looks.
+            let prog_only = match (req.method.as_str(), seg.as_slice()) {
+                ("GET", ["config"]) => true,
+                ("GET", ["setup", "whoami"]) => false,
+                ("POST", ["setup", "unlock" | "lock" | "pin"]) => false,
+                (_, ["setup", ..]) => true,
+                ("POST", ["spaces", _, "preview"]) => true,
+                ("POST", ["spaces", _, "looks", _, "save" | "capture" | "delete" | "rollback" | "playback"]) => true,
+                _ => false,
+            };
+            if prog_only && !programmer {
+                let pin_set = lock(&self.core).e.programmer_access().is_some();
+                return json_out(403, json!({"ok": false, "programmer": false, "pinSet": pin_set,
+                    "message": if pin_set { "Setup is locked: enter the programmer PIN on the Setup page" } else { "Set a programmer PIN on the Setup page first" }}));
+            }
+            if prog_only { self.is_programmer_touch(req, true); } // a Setup request keeps the session alive
+            let mut body = if req.method == "POST" { match req.json() { Ok(b) => b, Err(e) => return json_out(400, json!({"ok": false, "message": e})) } } else { json!({}) };
+            if prog_only && body.is_object() { body["by"] = json!("Programmer"); } // Setup and look edits log as the programmer
+            // PIN routes answer with their own status codes
+            if let ("POST", ["setup", "unlock" | "lock" | "pin"]) = (req.method.as_str(), seg.as_slice()) { return self.pin_route(seg[1], req, &body); }
             return match self.route(&req.method, &seg, req, &body) {
                 None => json_out(404, json!({"ok": false, "message": "No such API route"})),
                 Some(Ok(Reply::Text(t))) => (200, "text/plain; charset=utf-8".into(), t.into_bytes(), vec![]),
@@ -553,19 +725,100 @@ impl Server {
         // static files
         let mut p = if req.path == "/" { "/index.html".to_string() } else { req.path.clone() };
         if p == "/monitor" { p = "/monitor.html".into(); }
+        if p == "/status" { p = "/status.html".into(); } // read-only status for anyone in the control room
+        if p == "/brand/logo" { // the station's logo, from its profile
+            return match self.logo_file.as_ref().and_then(|f| fs::read(f).ok().map(|d| (f, d))) {
+                Some((f, d)) => (200, crate::stations::mime_of(f).into(), d, vec![]),
+                None => (404, "text/plain".into(), b"No logo".to_vec(), vec![]),
+            };
+        }
+        if p == "/setup/" { return (302, "text/plain".into(), vec![], vec![("location", "/setup".into())]); }
+        if p == "/setup" { p = "/index.html".into(); } // the programmer's entry: same panel, opens on the unlock page
         if p.split(['/', '\\']).any(|s| s == "..") { return (403, "text/plain".into(), b"Forbidden".to_vec(), vec![]); }
         let file = if p == "/engine.js" { self.root.join("src/engine.js") } else { self.root.join("public").join(p.trim_start_matches('/')) };
         match fs::read(&file) {
             Ok(data) => {
                 let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("");
                 let mime = match ext { "html" => "text/html; charset=utf-8", "js" => "text/javascript; charset=utf-8", "css" => "text/css", "json" => "application/json",
-                    "svg" => "image/svg+xml", "png" => "image/png", _ => "application/octet-stream" };
+                    "svg" => "image/svg+xml", "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "webp" => "image/webp", _ => "application/octet-stream" };
                 (200, mime.into(), data, vec![])
             }
             Err(_) => (404, "text/plain".into(), b"Not found".to_vec(), vec![]),
         }
     }
 
+    /// Is this request from an unlocked Setup tab? touch: keep the session alive (Setup requests only).
+    fn is_programmer_touch(&self, req: &Request, touch: bool) -> bool {
+        let Some(t) = req.header("x-lx-programmer") else { return false };
+        let now = now_ms();
+        let mut ss = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match ss.get(t).copied() {
+            Some(exp) if exp >= now => { if touch { ss.insert(t.to_string(), now + self.prog_timeout_ms); } true }
+            Some(_) => { ss.remove(t); false }
+            None => false,
+        }
+    }
+    fn is_programmer(&self, req: &Request) -> bool { self.is_programmer_touch(req, false) }
+    fn new_session(&self) -> String {
+        let t = crate::access::random_hex(24);
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(t.clone(), now_ms() + self.prog_timeout_ms);
+        t
+    }
+    /// Wrong PINs from this address in the last minute (five lock it out for a minute).
+    fn pin_tries(&self, addr: &str) -> usize {
+        let now = now_ms();
+        let mut bad = self.bad_pins.lock().unwrap_or_else(|e| e.into_inner());
+        let t = bad.entry(addr.to_string()).or_default();
+        t.retain(|x| now - x < 60000.0);
+        t.len()
+    }
+    fn wrong_pin(&self, addr: &str) { self.bad_pins.lock().unwrap_or_else(|e| e.into_inner()).entry(addr.to_string()).or_default().push(now_ms()); }
+    /// Unlock with the PIN, lock, or set/change the PIN (first time: anyone at /setup; after: unlocked, with the current PIN).
+    fn pin_route(&self, what: &str, req: &Request, b: &Value) -> (u16, String, Vec<u8>, Vec<(&'static str, String)>) {
+        let out = |code: u16, v: Value| (code, "application/json".to_string(), v.to_string().into_bytes(), vec![]);
+        let mins = self.prog_timeout_ms / 60000.0;
+        let addr = req.peer.clone();
+        let rec = lock(&self.core).e.programmer_access().cloned();
+        let pin = b["pin"].as_str().unwrap_or("");
+        match what {
+            "lock" => {
+                if let Some(t) = req.header("x-lx-programmer") {
+                    if self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(t).is_some() { lock(&self.core).e.log("setup", json!({"by": "Programmer", "message": "Setup locked"})); }
+                }
+                out(200, json!({"ok": true}))
+            }
+            "unlock" => {
+                if rec.is_none() { return out(200, json!({"ok": false, "pinSet": false, "message": "No programmer PIN yet: set one first"})); }
+                if self.pin_tries(&addr) >= 5 { return out(429, json!({"ok": false, "message": "Too many wrong PINs. Wait a minute."})); }
+                if !crate::access::pin_ok(rec.as_ref(), pin) {
+                    self.wrong_pin(&addr);
+                    lock(&self.core).e.log("refused", json!({"message": format!("Wrong programmer PIN from {}", addr), "by": "setup"}));
+                    return out(403, json!({"ok": false, "programmer": false, "message": "Wrong PIN"}));
+                }
+                self.bad_pins.lock().unwrap_or_else(|e| e.into_inner()).remove(&addr);
+                lock(&self.core).e.log("setup", json!({"by": "Programmer", "message": format!("Setup unlocked from {}", addr)}));
+                out(200, json!({"ok": true, "programmer": true, "session": self.new_session(), "timeoutMin": mins}))
+            }
+            _ => {
+                let had = rec.is_some();
+                if had {
+                    if !self.is_programmer_touch(req, true) { return out(403, json!({"ok": false, "programmer": false, "message": "Unlock Setup first"})); }
+                    if self.pin_tries(&addr) >= 5 { return out(429, json!({"ok": false, "message": "Too many wrong PINs. Wait a minute."})); }
+                    if !crate::access::pin_ok(rec.as_ref(), b["current"].as_str().unwrap_or("")) { self.wrong_pin(&addr); return out(200, json!({"ok": false, "message": "The current PIN is wrong"})); }
+                }
+                if !crate::access::pin_shape(pin) { return out(200, json!({"ok": false, "message": "A PIN is 4 to 12 characters, no spaces"})); }
+                match self.submit(json!({"op": "programmerPin", "access": crate::access::pin_record(pin), "source": "panel", "by": "Programmer"})) {
+                    Ok(r) if r["ok"] == false => out(200, r),
+                    Ok(_) => {
+                        let mut v = json!({"ok": true, "message": if had { "PIN changed" } else { "PIN set" }});
+                        if !had { v["programmer"] = json!(true); v["session"] = json!(self.new_session()); v["timeoutMin"] = json!(mins); }
+                        out(200, v)
+                    }
+                    Err(e) => out(400, json!({"ok": false, "message": e})),
+                }
+            }
+        }
+    }
     fn route(&self, method: &str, seg: &[&str], req: &Request, b: &Value) -> Option<Out> {
         let by = |d: &str| json!(s60(b.get("by"), d));
         let qby = || json!(s60(req.q("by").map(|s| Value::String(s.into())).as_ref(), "companion"));
@@ -591,9 +844,53 @@ impl Server {
                 let skip = c.recent.len().saturating_sub(n);
                 ok(Value::Array(c.recent.iter().skip(skip).cloned().collect()))
             }
-            ("GET", ["config"]) => { let c = lock(&self.core); ok(self.hello(&c)) }
+            ("GET", ["config"]) => {
+                let c = lock(&self.core);
+                let mut h = self.hello(&c);
+                let mut ctl = self.raw.get("controller").cloned().unwrap_or(json!({}));
+                if let Some(o) = ctl.as_object_mut() { o.remove("redundancy"); }
+                let spaces: Vec<Value> = self.raw["spaces"].as_array().cloned().unwrap_or_default().iter().map(|s| {
+                    let id = s["id"].as_str().unwrap_or("");
+                    json!({"id": id, "name": s["name"], "priority": s.get("priority").cloned().unwrap_or(json!(150)),
+                        "idleShutoffMin": s.get("idleShutoffMin").cloned().unwrap_or(json!(0)),
+                        "universes": c.e.spaces.get(id).map(|x| x.universes.clone()).unwrap_or_default(),
+                        "looks": s.get("looks").and_then(|l| l.as_object()).map(|l| l.len()).unwrap_or(0)})
+                }).collect();
+                if let Some(o) = h.as_object_mut() {
+                    o.insert("triggers".into(), self.raw.get("triggers").cloned().unwrap_or(json!({})));
+                    o.insert("controllerCfg".into(), ctl);
+                    o.insert("spaces".into(), Value::Array(spaces));
+                }
+                ok(h)
+            }
+            ("GET", ["looks", sp, lk]) => { let c = lock(&self.core); ok(c.e.look_def(sp, lk).map(|d| serde_json::to_value(d).unwrap()).unwrap_or(json!({"error": "not found"}))) }
+            ("GET", ["spaces", id, "patch"]) => {
+                let c = lock(&self.core);
+                match self.space_patch(&c, id) { Some(p) => ok(p), None => return Some(Err(format!("Unknown space: {}", id))) }
+            }
             ("GET", ["looks", sp, lk, "history"]) => { let c = lock(&self.core); ok(c.e.history(sp, lk).unwrap_or(json!({"error": "not found"}))) }
             ("GET", ["peer"]) => { let c = lock(&self.core); ok(c.p.status(c.e.now())) }
+
+            // Setup (programmer): patch, groups, palettes, universe priorities.
+            ("GET", ["setup", "whoami"]) => ok(json!({"ok": true, "programmer": self.is_programmer(req), "enabled": true, "pinSet": lock(&self.core).e.programmer_access().is_some(), "timeoutMin": self.prog_timeout_ms / 60000.0})),
+            ("GET", ["setup", id, "rig"]) => return Some(lock(&self.core).e.rig_view(id).map(Reply::Json)),
+            ("GET", ["setup", "tsl"]) => {
+                let st = self.tsl.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|t| Value::Object(t.status.clone())).unwrap_or(json!({}));
+                let c = lock(&self.core);
+                ok(json!({"ok": true, "spaces": Value::Object(c.e.tsl_configs()), "status": st, "sending": c.e.output_role == "leader"}))
+            }
+            ("POST", ["setup", "tsl", sp]) => return sub(json!({"op": "tsl", "space": sp, "tsl": b.get("tsl").cloned().unwrap_or(Value::Null), "source": "panel", "by": "Programmer"})),
+            ("GET", ["setup", "universes"]) => ok(json!({"ok": true, "priorities": Value::Object(lock(&self.core).e.universe_priorities())})),
+            ("POST", ["setup", "universe", u, "priority"]) => return sub(json!({"op": "universePriority", "universe": u.parse::<i64>().unwrap_or(0), "priority": b["priority"], "source": "panel", "by": "Programmer"})),
+            // What an edit would affect, without making it: the confirm dialogs ask this first.
+            ("POST", ["setup", id, "check", action]) => { let mut a = b.get("args").filter(|v| v.is_object()).cloned().unwrap_or(json!({})); a["check"] = json!(true); return Some(lock(&self.core).e.edit_rig(id, action, &a, "Programmer", false).map(Reply::Json)) }
+            ("POST", ["setup", id, "reset"]) => return sub(json!({"op": "rig", "space": id, "action": "reset", "args": {}, "override": truthy(&b["override"]), "source": "panel", "by": "Programmer"})),
+            ("POST", ["setup", id, action]) => {
+                if !["addFixture", "editFixture", "deleteFixture", "createGroup", "editGroup", "deleteGroup", "assign", "unassign", "savePalette", "deletePalette"].contains(action) { return Some(Err(format!("Unknown setup action {}", action))); }
+                let mut a = b.get("args").filter(|v| v.is_object()).cloned().unwrap_or_else(|| b.clone());
+                if let Some(o) = a.as_object_mut() { o.remove("override"); o.remove("by"); }
+                return sub(json!({"op": "rig", "space": id, "action": action, "args": a, "override": truthy(&b["override"]), "source": "panel", "by": "Programmer"}));
+            }
 
             ("POST", ["spaces", id, "fire"]) => return sub(cmd(vec![("op", json!("fire")), ("space", json!(id)), ("look", b["look"].clone()), ("fade", b["fade"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "onair"]) => return sub(cmd(vec![("op", json!("onair")), ("space", json!(id)), ("on", json!(truthy(&b["on"]))), ("source", json!("panel")), ("by", by("panel"))])),
@@ -619,12 +916,20 @@ impl Server {
             } else {
                 cmd(vec![("op", json!("saveCurrent")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("note", b["note"].clone()), ("by", by("panel"))])
             }),
+            ("POST", ["spaces", id, "looks", lk, "playback"]) => {
+                let mut c = json!({"op": "lookPlayback", "space": id, "look": lk, "by": "Programmer"});
+                if let Some(p) = b.get("priority") { c["priority"] = p.clone(); }
+                if let Some(i) = b.get("intensity") { c["intensity"] = i.clone(); }
+                return sub(c);
+            }
             ("POST", ["spaces", id, "looks", lk, "capture"]) => {
                 let Some(rx) = &self.receiver else { return Some(Err("sACN input is off".into())) };
                 let us = { let c = lock(&self.core); match c.e.space(id) { Ok(s) => s.universes.clone(), Err(e) => return Some(Err(e)) } };
                 let frames: Map<String, Value> = rx.snapshot(&us).into_iter().map(|(u, f)| (u.to_string(), json!(b64_encode(&f)))).collect();
                 return sub(cmd(vec![("op", json!("capture")), ("space", json!(id)), ("look", json!(lk)), ("label", b["label"].clone()), ("by", by("panel")), ("frames", Value::Object(frames))]));
             }
+            ("POST", ["spaces", id, "looks", lk, "delete"]) => return sub(cmd(vec![("op", json!("deleteLook")), ("space", json!(id)), ("look", json!(lk)), ("by", by("panel"))])),
+            ("POST", ["spaces", id, "preview"]) => return sub(cmd(vec![("op", json!("preview")), ("space", json!(id)), ("def", b["def"].clone()), ("override", ov()), ("source", json!("panel")), ("by", by("panel"))])),
             ("POST", ["spaces", id, "looks", lk, "rollback"]) => return sub(cmd(vec![("op", json!("rollback")), ("space", json!(id)), ("look", json!(lk)), ("version", b["version"].clone()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "chase"]) => return sub(cmd(vec![("op", json!("chase")), ("space", json!(id)), ("chase", b["chase"].clone()), ("loop", b["loop"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
             ("POST", ["spaces", id, "chase", "stop"]) => return sub(cmd(vec![("op", json!("stopChase")), ("space", json!(id)), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
@@ -661,6 +966,47 @@ impl Server {
                 let space = req.q("space").filter(|s| !s.is_empty()).map(|s| json!(s)).unwrap_or_else(hit);
                 return sub(cmd(vec![("op", json!("stopChase")), ("space", space), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
             }
+            // Shared rundown: the cue list every panel, the Stream Deck and PCR triggers use. GO fires NEXT and moves it on.
+            ("GET", ["rundown"]) => { let c = lock(&self.core); ok(c.e.rundown_state()) }
+            ("POST", ["rundown"]) => return sub(cmd(vec![("op", json!("rundown")), ("rows", b["rows"].clone()), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["rundown", "cue"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("row", b["row"].clone()), ("step", b["step"].clone()), ("source", json!("panel")), ("by", by("panel"))])),
+            ("POST", ["rundown", "go"]) => return sub(cmd(vec![("op", json!("rundownGo")), ("row", b["row"].clone()), ("override", ov()), ("source", panel_src()), ("by", by("panel"))])),
+            ("GET", ["rundown", "go"]) => {
+                let row = req.q("row").filter(|s| !s.is_empty()).and_then(|s| s.parse::<f64>().ok()).map(num).unwrap_or(Value::Null);
+                return sub(cmd(vec![("op", json!("rundownGo")), ("row", row), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["rundown", "next"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("step", json!(1)), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["rundown", "back"]) => return sub(cmd(vec![("op", json!("rundownCue")), ("step", json!(-1)), ("source", json!("companion")), ("by", qby())])),
+            ("GET", ["companion-rundown"]) => {
+                let c = lock(&self.core);
+                let r = c.e.rundown_state();
+                let n = r["next"].as_u64().unwrap_or(0) as usize;
+                Ok(Reply::Text(match r["rows"].as_array().and_then(|a| a.get(n)) {
+                    Some(x) => {
+                        let (sp, lk) = (x["space"].as_str().unwrap_or(""), x["look"].as_str().unwrap_or(""));
+                        let label = c.e.look_def(sp, lk).and_then(|d| d.label.clone()).filter(|l| !l.is_empty()).unwrap_or_else(|| lk.to_string());
+                        format!("NEXT {}: {}", n + 1, label)
+                    }
+                    None => "NO RUNDOWN".into(),
+                }))
+            }
+            // Companion feedback (no PIN): vars is every space's live look, on air, work light and hit as flat JSON for
+            // Generic HTTP's JSON variables; tally?space=main&look=night answers 1 while it is live (look, or fx=, or
+            // what=onair|panic), so a key stays lit for a look fired from the switcher or the panel too.
+            ("GET", ["companion", "vars"]) => ok(companion_vars(&lock(&self.core).e.state())),
+            ("GET", ["companion", "tally"]) => {
+                let st = lock(&self.core).e.state();
+                let sp = req.q("space").filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| studio_of(&st)["id"].as_str().unwrap_or("").to_string());
+                let fx = req.q("fx").filter(|s| !s.is_empty());
+                let kind = if fx.is_some() { "fx" } else { match req.q("what") { Some("onair") => "onair", Some("panic") => "panic", _ => "look" } };
+                let name = fx.or_else(|| req.q("look")).unwrap_or("");
+                match tally(&st, &sp, name, kind) { Some(n) => Ok(Reply::Text(n.to_string())), None => return Some(Err("Unknown space".into())) }
+            }
+            ("GET", ["triggers"]) => {
+                let n = req.q("n").and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite()).unwrap_or(100.0) as i64;
+                ok(json!(lock(&self.core).e.triggers(n, req.q("source").filter(|s| !s.is_empty()))))
+            }
+            ("GET", ["status"]) => ok(self.status(req.q("n").and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite()).unwrap_or(50.0) as i64)),
             ("GET", ["companion", id]) => {
                 let st = lock(&self.core).e.state();
                 let Some(s) = st["spaces"].as_array().and_then(|a| a.iter().find(|x| x["id"] == *id)).cloned() else { return Some(Err("Unknown space".into())) };
@@ -668,6 +1014,29 @@ impl Server {
                 let air = if truthy(&s["onAir"]) { " · ON AIR" } else { "" };
                 let rem = s["chase"].get("remainingSec").filter(|v| !v.is_null()).map(|v| format!(" · {}s", v)).unwrap_or_default();
                 Ok(Reply::Text(format!("{}{}{}", label, air, rem)))
+            }
+            // Stream Deck Studio dials: turn moves a pointer (nothing changes on air), push fires it.
+            ("GET", ["dial"]) => {
+                let Some(d) = req.q("dial").filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect::<String>()) else { return Some(Err("dial is required".into())) };
+                let step: f64 = req.q("step").filter(|s| !s.is_empty()).map(|s| s.parse().unwrap_or(0.0)).unwrap_or(0.0);
+                let st = lock(&self.core).e.state();
+                let mut dm = self.dials.lock().unwrap_or_else(|e| e.into_inner());
+                let (pos, item) = dial_step(&st, &d, dm.get(&d).copied(), step as i64);
+                match pos { Some(p) => { dm.insert(d, p); } None => { dm.remove(&d); } }
+                Ok(Reply::Text(dial_text(&item)))
+            }
+            ("GET", ["dial", "push"]) => {
+                let Some(d) = req.q("dial").filter(|s| !s.is_empty()).map(|s| s.chars().take(40).collect::<String>()) else { return Some(Err("dial is required".into())) };
+                let st = lock(&self.core).e.state();
+                let (pos, item) = { let mut dm = self.dials.lock().unwrap_or_else(|e| e.into_inner()); let r = dial_step(&st, &d, dm.get(&d).copied(), 0); if let Some(p) = r.0 { dm.insert(d.clone(), p); } r };
+                let _ = pos;
+                let Some(it) = item else { return Some(Err("Nothing to fire on that dial".into())) };
+                return sub(cmd(vec![("op", json!("fire")), ("space", json!(it.space)), ("look", json!(it.look)), ("override", q1("override")), ("source", json!("companion")), ("by", qby())]));
+            }
+            ("GET", ["companion-dial", d]) => {
+                let st = lock(&self.core).e.state();
+                let cur = self.dials.lock().unwrap_or_else(|e| e.into_inner()).get(*d).copied();
+                Ok(Reply::Text(dial_text(&dial_step(&st, d, cur, 0).1)))
             }
             ("GET", ["companion-peer"]) => {
                 let c = lock(&self.core);
@@ -680,4 +1049,105 @@ impl Server {
             _ => return None,
         })
     }
+}
+
+
+// ---------- Stream Deck Studio dials (same rules as public/v2/deckmap.js) ----------
+#[derive(Clone, Debug)]
+struct DialItem { space: String, look: String, label: String, live: bool }
+
+fn dial_list(st: &Value, dial: &str) -> Vec<DialItem> {
+    let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
+    let Some(studio) = spaces.iter().find(|s| s["id"] == st["panel"]["studio"]).or_else(|| spaces.first()).cloned() else { return vec![] };
+    let names = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default() };
+    let looks = |s: &Value| -> Vec<(String, String)> { s["looks"].as_array().map(|a| a.iter().map(|l| (l["name"].as_str().unwrap_or("").to_string(), l["label"].as_str().unwrap_or("").to_string())).collect()).unwrap_or_default() };
+    let label = |s: &Value, n: &str| looks(s).into_iter().find(|(k, _)| k == n).map(|(_, l)| if l.is_empty() { n.to_string() } else { l }).unwrap_or_else(|| n.to_string());
+    if dial == "studio" {
+        let stack = names(&studio["stack"]);
+        let live = |n: &str| if !stack.is_empty() { stack.iter().any(|x| x == n) } else { studio["look"].as_str() == Some(n) };
+        let (dp, sp) = (names(&studio["dayparts"]), names(&studio["specials"]));
+        let list: Vec<String> = if !dp.is_empty() || !sp.is_empty() { dp.into_iter().chain(sp).collect() } else { looks(&studio).into_iter().map(|(k, _)| k).filter(|k| k != "off").collect() };
+        let have = looks(&studio);
+        let sid = studio["id"].as_str().unwrap_or("").to_string();
+        return list.into_iter().filter(|n| have.iter().any(|(k, _)| k == n)).map(|n| DialItem { space: sid.clone(), label: label(&studio, &n), live: live(&n), look: n }).collect();
+    }
+    let mut out = vec![];
+    for b in spaces.iter().filter(|s| if dial == "b" { s["id"] != studio["id"] } else { s["id"] == dial }) {
+        let bid = b["id"].as_str().unwrap_or("").to_string();
+        let bname = b["name"].as_str().unwrap_or("").to_string();
+        let ls = looks(b);
+        for (k, l) in ls.iter().filter(|(k, _)| k != "off").chain(ls.iter().filter(|(k, _)| k == "off")) {
+            let lab = if l.is_empty() { k.clone() } else { l.clone() };
+            out.push(DialItem { space: bid.clone(), look: k.clone(), label: format!("{} {}", bname, lab), live: b["look"].as_str() == Some(k.as_str()) && k != "off" });
+        }
+    }
+    out
+}
+
+fn dial_step(st: &Value, dial: &str, pos: Option<usize>, step: i64) -> (Option<usize>, Option<DialItem>) {
+    let l = dial_list(st, dial);
+    if l.is_empty() { return (None, None); }
+    let n = l.len() as i64;
+    let mut i: i64 = match pos { Some(p) if (p as i64) < n => p as i64, _ => match l.iter().position(|x| x.live) { Some(p) => p as i64, None => if step > 0 { -1 } else { 0 } } };
+    i = ((i + step) % n + n) % n;
+    (Some(i as usize), Some(l[i as usize].clone()))
+}
+
+fn dial_text(item: &Option<DialItem>) -> String {
+    match item { None => "-".into(), Some(x) => format!("{}{}", x.label, if x.live { " · LIVE" } else { "" }) }
+}
+
+// ---------- TSL and Companion feedback (same as src/server.js and public/v2/deckmap.js) ----------
+fn tsl_targets(e: &Engine) -> Vec<(String, Value, crate::tsl::Umd)> {
+    let st = e.state();
+    st["spaces"].as_array().map(|a| a.iter().filter_map(|s| {
+        let id = s["id"].as_str()?;
+        let c = e.tsl_config(id)?;
+        if c["protocol"] == "off" || c["host"].as_str().map(|h| h.is_empty()).unwrap_or(true) { return None; }
+        let u = crate::tsl::umd_for(s, &c);
+        Some((id.to_string(), c, u))
+    }).collect()).unwrap_or_default()
+}
+fn studio_of(st: &Value) -> Value {
+    let spaces = st["spaces"].as_array().cloned().unwrap_or_default();
+    spaces.iter().find(|s| s["id"] == st["panel"]["studio"]).or_else(|| spaces.first()).cloned().unwrap_or(Value::Null)
+}
+fn is_live(s: &Value, n: &str) -> bool {
+    match s["stack"].as_array().filter(|a| !a.is_empty()) { Some(a) => a.iter().any(|x| x.as_str() == Some(n)), None => s["look"].as_str() == Some(n) }
+}
+fn companion_vars(st: &Value) -> Value {
+    let mut v = Map::new();
+    for s in st["spaces"].as_array().cloned().unwrap_or_default() {
+        let id = s["id"].as_str().unwrap_or("");
+        let look = s["look"].as_str().unwrap_or("");
+        let label_of = |n: &str| s["looks"].as_array().and_then(|a| a.iter().find(|l| l["name"].as_str() == Some(n))).and_then(|l| l["label"].as_str()).filter(|l| !l.is_empty()).unwrap_or(n).to_string();
+        let panic = truthy(&s["panic"]);
+        v.insert(format!("{id}_look"), json!(look));
+        v.insert(format!("{id}_label"), json!(if panic { "WORK LIGHT".to_string() } else if s["chase"].is_object() { format!("FX {}", s["chase"]["label"].as_str().unwrap_or("")) }
+            else if !look.is_empty() && look != "off" { s["lookLabel"].as_str().filter(|l| !l.is_empty()).map(String::from).unwrap_or_else(|| label_of(look)) } else { "OFF".into() }));
+        let live: Vec<String> = match s["stack"].as_array().filter(|a| !a.is_empty()) { Some(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(), None => if look.is_empty() { vec![] } else { vec![look.to_string()] } };
+        v.insert(format!("{id}_live"), json!(live.join("+")));
+        v.insert(format!("{id}_onair"), json!(if truthy(&s["onAir"]) { 1 } else { 0 }));
+        v.insert(format!("{id}_panic"), json!(if panic { 1 } else { 0 }));
+        v.insert(format!("{id}_fx"), json!(s["chase"]["name"].as_str().unwrap_or("")));
+        v.insert(format!("{id}_fx_sec"), s["chase"].get("remainingSec").filter(|x| !x.is_null()).cloned().unwrap_or(json!("")));
+        for l in s["looks"].as_array().cloned().unwrap_or_default() {
+            let n = l["name"].as_str().unwrap_or("");
+            v.insert(format!("{id}__{n}"), json!(if !panic && is_live(&s, n) && n != "off" { 1 } else { 0 }));
+        }
+        for x in s["hits"].as_array().cloned().unwrap_or_default() {
+            let n = x["name"].as_str().unwrap_or("");
+            v.insert(format!("{id}__fx_{n}"), json!(if s["chase"]["name"].as_str() == Some(n) { 1 } else { 0 }));
+        }
+    }
+    Value::Object(v)
+}
+fn tally(st: &Value, space: &str, name: &str, kind: &str) -> Option<u8> {
+    let s = st["spaces"].as_array()?.iter().find(|s| s["id"].as_str() == Some(space))?;
+    Some(match kind {
+        "fx" => (s["chase"]["name"].as_str() == Some(name)) as u8,
+        "onair" => truthy(&s["onAir"]) as u8,
+        "panic" => truthy(&s["panic"]) as u8,
+        _ => (!truthy(&s["panic"]) && name != "off" && is_live(s, name)) as u8,
+    })
 }

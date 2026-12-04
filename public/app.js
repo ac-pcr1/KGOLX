@@ -90,7 +90,8 @@ function render() {
   $('#role').className = `role ${pr && !pr.standalone ? pr.role : ''}`;
   $('#demoTag').hidden = !backend.demo;
   $('.cctAll').hidden = !state.spaces.some(x => x.cct); // only when some space has colour temperature control
-  const title = state.panel?.title || state.controller || 'KGOLX';
+  const title = state.panel?.title || state.product?.name || state.controller || 'Studio LX';
+  if (state.product?.colour) document.documentElement.style.setProperty('--brand', state.product.colour);
   if ($('#brand').textContent !== title) { $('#brand').textContent = title; document.title = `${title} · Director Panel${backend.demo ? ' (demo)' : ''}`; }
   $('#stationName').textContent = state.station?.name || '';
   const tabs = tabsNow();
@@ -191,7 +192,7 @@ function hitsPanel(s) {
   if (!s.hits?.length) return null;
   const c = s.chase;
   return h('div', { class: 'hits' },
-    h('h3', {}, 'Hits', h('span', {}, 'chases for big wins; they return to the look underneath')),
+    h('h3', {}, 'Effects', h('span', {}, 'Auto-return to live look')),
     h('div', { class: `row ${s.onAir ? 'locked' : ''}` }, s.hits.map(x => h('button', {
       class: `look hit ${c?.name === x.name ? 'cur' : ''}`,
       onclick: () => act(`/api/spaces/${s.id}/chase`, { chase: x.name }),

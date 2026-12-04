@@ -1,8 +1,8 @@
 //! The engine tests from test/engine.test.js, on the same KGO station file.
 mod common;
 use common::*;
-use kgolx::engine::{lux_to_level, parse_channel_str, Engine, SensorMode};
-use kgolx::triggers::{handle_closure, handle_rosstalk};
+use studio_lx::engine::{lux_to_level, parse_channel_str, Engine, SensorMode};
+use studio_lx::triggers::{handle_closure, handle_rosstalk};
 use serde_json::json;
 use std::collections::BTreeMap;
 

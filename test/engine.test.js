@@ -210,7 +210,7 @@ test('a hit chases the set over the look, then fades back to it when its run tim
   const { e, log, adv } = make();
   e.fire('main', 'night', { fade: 0 });
   adv(10);
-  const r = handleRossTalk(e, config.triggers, 'macro on STUDIO_A-HIT1'); // Big win, 20 s
+  const r = handleRossTalk(e, config.triggers, 'macro on STUDIO_A-HIT1'); // Sports FX, 20 s
   assert.equal(r.ok, true);
   adv(400);
   assert.equal(ch(e, 3, 1), 255);                      // step 1: cyc red full

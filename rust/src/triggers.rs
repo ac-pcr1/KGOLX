@@ -8,6 +8,17 @@ fn s<'a>(a: &'a Value, k: &str) -> Option<&'a str> { a.get(k).and_then(|v| v.as_
 pub fn run_action(engine: &mut Engine, action: Option<&Value>, source: &str, by: &str) -> R {
     let a = match action { Some(a) if a.is_object() => a, _ => return Ok(json!({"ok": false, "message": "No action mapped"})) };
     let o = Opts::by(source, if by.is_empty() { source } else { by });
+    // Rundown actions, for whatever the PCR sends playlist cues with: {"rundown": "go"|"next"|"back"|"cue"}, optional "row".
+    if let Some(k) = a.get("rundown").and_then(|v| v.as_str()) {
+        let row = a.get("row").filter(|v| !v.is_null()).map(crate::util::to_num);
+        return match k.to_ascii_lowercase().as_str() {
+            "go" => engine.rundown_go(row, &o),
+            "next" => engine.rundown_cue(None, 1.0),
+            "back" => engine.rundown_cue(None, -1.0),
+            "cue" => engine.rundown_cue(row, 0.0),
+            _ => Ok(json!({"ok": false, "message": "Rundown action is go, next, back or cue"})),
+        };
+    }
     if let Some(t) = s(a, "panic") { return engine.panic(t, &o); }
     if let Some(t) = s(a, "release") { return engine.release(t, &o); }
     if let Some(on) = a.get("onair") { return engine.set_on_air(s(a, "space").unwrap_or(""), crate::util::truthy(on), &o); }
@@ -35,6 +46,13 @@ pub fn handle_rosstalk(engine: &mut Engine, triggers: &Value, line: &str, by: &s
         ["CHASE", sp, c] => engine.fire_chase(sp, c, &o, None),
         ["STOPCHASE", sp] => engine.stop_chase(sp, &o, "stopped"),
         ["ONAIR", sp, v] if *v == "0" || *v == "1" => engine.set_on_air(sp, *v == "1", &o),
+        [r, g] if r.eq_ignore_ascii_case("RUNDOWN") && g.eq_ignore_ascii_case("GO") => engine.rundown_go(None, &Opts::by("rundown", by)),
+        [r, g, n] if r.eq_ignore_ascii_case("RUNDOWN") && g.eq_ignore_ascii_case("GO") && n.chars().all(|c| c.is_ascii_digit()) =>
+            engine.rundown_go(n.parse::<f64>().ok(), &Opts::by("rundown", by)),
+        [r, d] if r.eq_ignore_ascii_case("RUNDOWN") && (d.eq_ignore_ascii_case("NEXT") || d.eq_ignore_ascii_case("BACK")) =>
+            engine.rundown_cue(None, if d.eq_ignore_ascii_case("NEXT") { 1.0 } else { -1.0 }),
+        [r, c, n] if r.eq_ignore_ascii_case("RUNDOWN") && c.eq_ignore_ascii_case("CUE") && n.chars().all(|c| c.is_ascii_digit()) =>
+            engine.rundown_cue(n.parse::<f64>().ok(), 0.0),
         ["PANIC", t] => engine.panic(&all(t), &o),
         ["RELEASE", t] => engine.release(&all(t), &o),
         _ => {

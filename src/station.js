@@ -1,8 +1,23 @@
-// Station profiles. One codebase serves every station; a station file (config/stations/<id>.json) holds
-// its spaces, universes, looks, hits, triggers and panel layout. This file checks a station file and works
+// Station profiles. One codebase serves every station; a station file (stations/<id>/station.json) holds
+// its product name and branding, spaces, universes, looks, hits, triggers and panel layout. This file checks a station file and works
 // out the panel tabs and simulation start from it. Pure JavaScript, no Node imports (it runs in the demo too).
 
 const RESERVED_TABS = new Set(['looks', 'log']);
+
+// The name every page, the browser tab, the status page and the Companion export show. It comes from the
+// station profile ("product"), so the same code carries each station's own name.
+export const PRODUCT_DEFAULT = 'Studio LX';
+const text = v => (typeof v === 'string' && v.trim() ? v.trim() : null);
+export function productOf(config) {
+  const p = config.product || {};
+  const name = text(p.name) || text(config.panel?.title) || text(config.controller?.name) || PRODUCT_DEFAULT;
+  return {
+    name,
+    short: text(p.short) || name,
+    colour: /^#[0-9a-f]{6}$/i.test(p.colour || '') ? p.colour.toLowerCase() : null,
+    logo: text(p.logo),
+  };
+}
 
 // Check a station file. Errors stop the controller from starting (better than a dead button on air);
 // warnings are logged.
@@ -10,6 +25,13 @@ export function checkStation(config) {
   const errors = [], warnings = [];
   const spaces = Array.isArray(config.spaces) ? config.spaces : [];
   if (!spaces.length) errors.push('No spaces defined');
+  const prod = config.product;
+  if (prod !== undefined && (typeof prod !== 'object' || prod === null || Array.isArray(prod))) errors.push('"product" must be an object with name, colour and logo');
+  else if (prod) {
+    if (prod.name !== undefined && !text(prod.name)) errors.push('product.name must be text, like "WXYZ LX"');
+    if (prod.colour !== undefined && !/^#[0-9a-f]{6}$/i.test(prod.colour)) warnings.push(`product.colour "${prod.colour}" is not a #rrggbb colour; the default is used`);
+    if (prod.logo !== undefined && (!text(prod.logo) || /^\/|\.\./.test(prod.logo))) errors.push('product.logo must be a path inside the station folder, like "brand/logo.svg"');
+  }
   const byId = new Map();
   for (const s of spaces) {
     if (!s.id || !/^[A-Za-z0-9_-]+$/.test(s.id)) errors.push(`Space id "${s.id}" must be letters, digits, - or _`);
@@ -51,6 +73,7 @@ export function checkStation(config) {
   const t = config.triggers || {};
   for (const sect of ['rosstalk', 'gpi', 'cc', 'closures']) for (const [k, a] of Object.entries(t[sect] || {})) if (!k.startsWith('_')) checkAction(`Trigger ${sect} "${k}"`, a);
   // Panel tabs
+  if (config.panel?.studio !== undefined && !byId.has(config.panel.studio)) errors.push(`panel.studio names unknown space "${config.panel.studio}"`);
   for (const tab of config.panel?.tabs || []) {
     if (!tab.id || RESERVED_TABS.has(tab.id)) errors.push(`Panel tab id "${tab.id}" is missing or reserved`);
     for (const id of tab.spaces || [tab.id]) if (!byId.has(id)) errors.push(`Panel tab ${tab.id}: unknown space "${id}"`);
@@ -98,7 +121,10 @@ export function resolvePanel(config) {
   }
   const tabOf = {};
   for (const t of tabs) for (const id of t.spaces) tabOf[id] = t.id;
-  return { title: p.title || config.controller?.name || 'KGOLX', tabs, tabOf, notes: p.notes || {} };
+  // The Studio: the space the Studio page, the Stream Deck map and the rundown work on. panel.studio names it;
+  // otherwise the first space that isn't on/off.
+  const studio = (p.studio && spaces.some(s => s.id === p.studio)) ? p.studio : (spaces.find(s => s.kind !== 'onoff') || spaces[0])?.id || null;
+  return { title: text(p.title) || productOf(config).name, studio, tabs, tabOf, notes: p.notes || {} };
 }
 
 // Starting looks for --sim and the browser demo. Without a "simulation" block: nothing fires, and spaces

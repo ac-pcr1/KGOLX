@@ -1,0 +1,325 @@
+{
+  "_about": "Which Eos cue becomes which KGO LX look, and which Eos effect becomes which hit, for the KGO Studio. Mapped from the operator macro page (magic sheet 3.5): talent macros 70 to 80 and Promo, scenic cues in lists 6 and 101 to 104, blackout macro 2003. Each look holds only the addresses its Eos list (or sub) holds and they stack latest-takes-precedence, as the Eos faders do. tools/eos-import.js reads this with the show's ASCII export and rewrites the Studio space of station.json beside this file. Edit this file, not the station file, then rerun the importer.",
+  "station": "kgo",
+  "space": "main",
+  "showName": "KGO_Studio_022024.asc",
+  "universes": {
+    "1": "House lighting (direct dimmers)",
+    "2": "Talent lighting",
+    "3": "Set lighting",
+    "4": "Overflow"
+  },
+  "dayparts": [
+    "am",
+    "midday",
+    "midday_2",
+    "pm",
+    "night",
+    "wknd_am",
+    "wknd_pm",
+    "wknd_night",
+    "atg_2",
+    "couch",
+    "promo"
+  ],
+  "specials": [
+    "set_am",
+    "set_midday",
+    "set_pm",
+    "set_night",
+    "atg",
+    "dubs",
+    "bth",
+    "election"
+  ],
+  "looks": {
+    "am": {
+      "cue": "132/1",
+      "label": "Morning",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 70: list 132 cue 1, then scenic 6/1",
+      "then": [
+        "set_am"
+      ]
+    },
+    "midday": {
+      "cue": "133/1",
+      "label": "Midday",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 71: list 133 cue 1"
+    },
+    "midday_2": {
+      "cue": "226/1",
+      "label": "Midday 2",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 80: list 226 cue 1"
+    },
+    "pm": {
+      "cue": "35/2",
+      "label": "Afternoon",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 72: list 35 cue 2, then scenic 6/3",
+      "then": [
+        "set_pm"
+      ]
+    },
+    "pm2": {
+      "cue": "35/3",
+      "label": "Afternoon 2",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 73: list 35 cue 3. Not on the operator page; kept for the PM2 RossTalk trigger"
+    },
+    "night": {
+      "cue": "35/4",
+      "label": "Night",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 74: list 35 cue 4"
+    },
+    "wknd_am": {
+      "cue": "140/1",
+      "label": "Weekend Morning",
+      "layer": "talent",
+      "why": "Macro 75: list 140 cue 1"
+    },
+    "wknd_night": {
+      "cue": "140/2",
+      "label": "Weekend Night",
+      "layer": "talent",
+      "why": "Macro 76: list 140 cue 2"
+    },
+    "wknd_pm": {
+      "cue": "140/3",
+      "label": "Weekend Afternoon",
+      "layer": "talent",
+      "why": "Macro 78: list 140 cue 3"
+    },
+    "atg_2": {
+      "cue": "230/1",
+      "label": "ATG 2",
+      "layer": "talent",
+      "base": true,
+      "why": "Macro 79: list 230 cue 1"
+    },
+    "couch": {
+      "sub": 1,
+      "chans": {
+        "1030": 55
+      },
+      "label": "Couch",
+      "layer": "talent",
+      "why": "Macro 77: sub 1 (Couch) at full and channel 1030 at 55; the other talent macros take both out"
+    },
+    "promo": {
+      "cue": "5/10",
+      "label": "Promo",
+      "layer": "talent",
+      "why": "Operator page Q 5/10"
+    },
+    "set_am": {
+      "cue": "6/1",
+      "label": "Morning Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/1"
+    },
+    "set_midday": {
+      "cue": "6/2",
+      "label": "Mid Day Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/2"
+    },
+    "set_pm": {
+      "cue": "6/3",
+      "label": "Afternoon Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/3"
+    },
+    "set_night": {
+      "cue": "6/4",
+      "label": "Night Set",
+      "layer": "scenic",
+      "why": "Scenic Q 6/4"
+    },
+    "atg": {
+      "cue": "101/1",
+      "label": "ATG",
+      "layer": "scenic",
+      "why": "Scenic Q 101/1"
+    },
+    "dubs": {
+      "cue": "102/1",
+      "label": "Dubs",
+      "layer": "scenic",
+      "why": "Scenic Q 102/1"
+    },
+    "bth": {
+      "cue": "104/1",
+      "label": "BTH",
+      "layer": "scenic",
+      "why": "Scenic Q 104/1"
+    },
+    "election": {
+      "cue": "103/1",
+      "label": "Election",
+      "layer": "scenic",
+      "why": "Scenic Q 103/1"
+    },
+    "off": {
+      "groups": {},
+      "label": "Blackout",
+      "fade": 5,
+      "base": true,
+      "why": "Macro 2003 Go to Cue Out"
+    },
+    "work": {
+      "label": "Work lights (end of day)",
+      "fade": 0,
+      "layer": "work",
+      "workLights": true,
+      "groups": {
+        "work_lights": 100
+      },
+      "why": "End of the broadcast day: adds the work lights over whatever is up; the next talent base look clears them. The WORK LIGHT button brings up this look alone."
+    }
+  },
+  "hits": {
+    "niners": {
+      "label": "49ers FX",
+      "kind": "palettes",
+      "effect": "91",
+      "base": [
+        "35/4",
+        "101/1"
+      ],
+      "fade": 0,
+      "hold": 0.5,
+      "runSec": 20,
+      "returnFadeSec": 2,
+      "why": "Effect 91 ATG FX 49rs (macro ATG FX 49rs): palettes 901 gold and 902 alternating, on the ATG look. Eos gives the steps no time, so each holds half a second."
+    },
+    "warriors": {
+      "label": "Warriors FX",
+      "kind": "palettes",
+      "effect": "92",
+      "base": [
+        "35/4",
+        "102/1"
+      ],
+      "runSec": 20,
+      "returnFadeSec": 2,
+      "why": "Effect 92 Warriors ATF FX (macro ATG FX Warriors): palettes 903 and 904, one-second crossfades, on the Dubs ATG look."
+    },
+    "disco": {
+      "label": "Rainbow FX",
+      "kind": "rainbow",
+      "effect": "917",
+      "effectChannelsFrom": "900/49.9",
+      "base": [
+        "35/4",
+        "1/49"
+      ],
+      "cycleSec": 3,
+      "loop": true,
+      "returnFadeSec": 2,
+      "why": "Cue 49.9 ATG DISCO runs effect 917 Rainbow RGB on its fixtures; six hues stand in for the rainbow."
+    },
+    "flash": {
+      "label": "Promo Flash",
+      "kind": "flash",
+      "effect": "32",
+      "effectChannelsFrom": "1/10.2",
+      "base": [
+        "35/4",
+        "1/10"
+      ],
+      "fade": 0,
+      "hold": 0.5,
+      "runSec": 10,
+      "returnFadeSec": 1,
+      "why": "Cue 10.2 ATG PROMO DISCO runs effect 32: its fixtures flash off and back every half second."
+    }
+  },
+  "triggers": {
+    "rosstalk": {
+      "macro on STUDIO_A-DUBS": {
+        "space": "main",
+        "look": "dubs"
+      },
+      "macro on STUDIO_A-BTH": {
+        "space": "main",
+        "look": "bth"
+      },
+      "macro on STUDIO_A-HIT1": {
+        "space": "main",
+        "chase": "niners"
+      },
+      "macro on STUDIO_A-HIT2": {
+        "space": "main",
+        "chase": "warriors"
+      },
+      "macro on STUDIO_A-HIT3": {
+        "space": "main",
+        "chase": "disco"
+      },
+      "macro on STUDIO_A-HIT4": {
+        "space": "main",
+        "chase": "flash"
+      },
+      "macro on STUDIO_A-PM2": {
+        "space": "main",
+        "look": "pm2"
+      },
+      "macro on STUDIO_A-PROMO": {
+        "space": "main",
+        "look": "promo"
+      }
+    },
+    "closures": {
+      "5": {
+        "space": "main",
+        "chase": "niners",
+        "_note": "placeholder input"
+      }
+    }
+  },
+  "removeTriggers": {
+    "rosstalk": [
+      "macro on STUDIO_A-VALK",
+      "macro on STUDIO_A-INTERVIEW"
+    ]
+  },
+  "simulationLook": "night",
+  "questions": [
+    "Valkyries: there is no Valkyries cue or effect in the show, so that look and its switcher macro are out until you name one."
+  ],
+  "name": "Studio",
+  "ltp": true,
+  "liveLists": [
+    "5",
+    "6",
+    "35",
+    "101",
+    "102",
+    "103",
+    "104",
+    "132",
+    "133",
+    "140",
+    "226",
+    "230"
+  ],
+  "sections": {
+    "dayparts": "TALENT",
+    "specials": "SCENIC"
+  },
+  "workLights": {
+    "_about": "Work lights normally come up only once the broadcast day is over (AC, Dec 3). KGOLX holds this group at zero in every look but the work look; the report lists Eos cues that have them up, and their recorded levels are kept.",
+    "group": "work_lights",
+    "inLooks": "off"
+  }
+}

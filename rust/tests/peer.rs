@@ -1,8 +1,8 @@
 //! The two-copy tests from test/peer.test.js: two copies linked in memory, on one fake clock.
 mod common;
 use common::*;
-use kgolx::engine::{Engine, Opts};
-use kgolx::peer::{Peer, Settings, Submit};
+use studio_lx::engine::{Engine, Opts};
+use studio_lx::peer::{Peer, Settings, Submit};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 

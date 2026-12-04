@@ -10,12 +10,36 @@ fn strs(v: &Value) -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x|
 
 pub struct Check { pub errors: Vec<String>, pub warnings: Vec<String> }
 
+/// The name every page, the browser tab, the status page and the Companion export show, from the station
+/// profile's "product" block, so the same code carries each station's own name (src/station.js productOf).
+pub const PRODUCT_DEFAULT: &str = "Studio LX";
+fn text(v: Option<&Value>) -> Option<String> { v.and_then(|x| x.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) }
+fn is_colour(s: &str) -> bool { s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit()) }
+pub fn product_of(config: &Value) -> Value {
+    let p = config.get("product").cloned().unwrap_or(json!({}));
+    let name = text(p.get("name")).or_else(|| text(config.pointer("/panel/title"))).or_else(|| text(config.pointer("/controller/name"))).unwrap_or_else(|| PRODUCT_DEFAULT.into());
+    let colour = p.get("colour").and_then(|v| v.as_str()).filter(|s| is_colour(s)).map(|s| s.to_lowercase());
+    json!({"name": name, "short": text(p.get("short")).unwrap_or_else(|| name.clone()), "colour": colour, "logo": text(p.get("logo"))})
+}
+
 /// Check a station file. Errors stop the controller from starting; warnings are logged.
 pub fn check(config: &Value) -> Check {
     let mut errors = vec![];
     let mut warnings = vec![];
     let spaces: Vec<Value> = config.get("spaces").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     if spaces.is_empty() { errors.push("No spaces defined".to_string()); }
+    match config.get("product") {
+        None => {}
+        Some(Value::Object(p)) => {
+            if p.contains_key("name") && text(p.get("name")).is_none() { errors.push("product.name must be text, like \"WXYZ LX\"".into()); }
+            if let Some(c) = p.get("colour") { if !c.as_str().map(is_colour).unwrap_or(false) { warnings.push(format!("product.colour {} is not a #rrggbb colour; the default is used", c)); } }
+            if let Some(l) = p.get("logo") {
+                let bad = match text(Some(l)) { None => true, Some(s) => s.starts_with('/') || s.contains("..") };
+                if bad { errors.push("product.logo must be a path inside the station folder, like \"brand/logo.svg\"".into()); }
+            }
+        }
+        Some(_) => errors.push("\"product\" must be an object with name, colour and logo".into()),
+    }
     let mut by_id: HashMap<String, Value> = HashMap::new();
     let id_ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     for s in &spaces {
@@ -91,6 +115,10 @@ pub fn check(config: &Value) -> Check {
             if !k.starts_with('_') { check_action(&format!("Trigger {} \"{}\"", sect, k), &a, &by_id, &mut errors); }
         }
     }
+    if let Some(st) = config.pointer("/panel/studio") {
+        let id = st.as_str().unwrap_or("");
+        if !by_id.contains_key(id) { errors.push(format!("panel.studio names unknown space \"{}\"", id)); }
+    }
     for tab in config.pointer("/panel/tabs").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
         let tid = tab.get("id").and_then(|v| v.as_str()).unwrap_or("");
         if tid.is_empty() || RESERVED_TABS.contains(&tid) { errors.push(format!("Panel tab id \"{}\" is missing or reserved", tid)); }
@@ -143,10 +171,12 @@ pub fn resolve_panel(config: &Value) -> Value {
     for t in &tabs {
         for id in strs(&t["spaces"]) { tab_of.insert(id, t["id"].clone()); }
     }
-    let title = p.get("title").and_then(|v| v.as_str()).map(String::from)
-        .or_else(|| config.pointer("/controller/name").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_else(|| "KGOLX".into());
-    json!({"title": title, "tabs": tabs, "tabOf": tab_of, "notes": p.get("notes").cloned().unwrap_or(json!({}))})
+    let title = text(p.get("title")).unwrap_or_else(|| product_of(config)["name"].as_str().unwrap_or(PRODUCT_DEFAULT).to_string());
+    // The Studio: panel.studio, else the first space that isn't on/off.
+    let sid = |s: &Value| s.get("id").and_then(|v| v.as_str()).map(String::from);
+    let studio = p.get("studio").and_then(|v| v.as_str()).filter(|id| spaces.iter().any(|s| sid(s).as_deref() == Some(*id))).map(String::from)
+        .or_else(|| spaces.iter().find(|s| s.get("kind").and_then(|k| k.as_str()) != Some("onoff")).or_else(|| spaces.first()).and_then(sid));
+    json!({"title": title, "studio": studio, "tabs": tabs, "tabOf": tab_of, "notes": p.get("notes").cloned().unwrap_or(json!({}))})
 }
 
 /// Starting looks for --sim. Without a "simulation" block, spaces with a light sensor get a dusk reading.
@@ -174,7 +204,6 @@ pub fn default_hit_space(config: &Value) -> Option<String> {
 pub fn station_of(config: &Value) -> (String, String) {
     let id = config.pointer("/station/id").and_then(|v| v.as_str()).unwrap_or("default").to_string();
     let name = config.pointer("/station/name").and_then(|v| v.as_str()).map(String::from)
-        .or_else(|| config.pointer("/controller/name").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_else(|| "Studio".into());
+        .unwrap_or_else(|| product_of(config)["name"].as_str().unwrap_or(PRODUCT_DEFAULT).to_string());
     (id, name)
 }

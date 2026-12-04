@@ -6,14 +6,14 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_kgolx");
+const BIN: &str = env!("CARGO_BIN_EXE_studio-lx");
 fn root() -> String { format!("{}/..", env!("CARGO_MANIFEST_DIR")) }
 
 struct Proc(Child);
 impl Drop for Proc { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
 
 fn tmpdir(tag: &str) -> String {
-    let d = std::env::temp_dir().join(format!("kgolx-{}-{}-{}", tag, std::process::id(), Instant::now().elapsed().as_nanos()));
+    let d = std::env::temp_dir().join(format!("studio-lx-{}-{}-{}", tag, std::process::id(), Instant::now().elapsed().as_nanos()));
     std::fs::create_dir_all(&d).unwrap();
     d.display().to_string()
 }
@@ -90,7 +90,7 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     let mut child = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--sim".into()]);
     let mut first = String::new();
     BufReader::new(child.0.stdout.take().unwrap()).read_line(&mut first).unwrap();
-    assert!(first.starts_with("KFSNLX ") && first.contains("station KFSN ABC30 Fresno"), "{}", first);
+    assert!(first.starts_with("KFSN LX ") && first.contains("station KFSN ABC30 Fresno"), "{}", first);
     wait_up(p);
     let st = get(p, "/api/state");
     assert_eq!(st["station"]["id"], "kfsn");
@@ -100,8 +100,19 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     // Companion: no space given means the station's hit space
     assert_eq!(get(p, "/api/chase?chase=flash")["ok"], true);
     let t = get_text(p, "/api/companion/main");
-    assert!(t.starts_with("Hit: Flash · ") && t.ends_with('s'), "{}", t);
+    assert!(t.starts_with("FX: Flash · ") && t.ends_with('s'), "{}", t);
     get(p, "/api/chase/stop");
+    // Stream Deck Studio dials: KFSN Studio walks talent then scenic; push fires the pointer.
+    get(p, "/api/fire?space=main&look=am");
+    assert_eq!(get_text(p, "/api/dial?dial=studio&step=1"), "Midday");
+    assert_eq!(get_text(p, "/api/dial?dial=studio&step=-2"), "Breaking news");
+    assert_eq!(get_text(p, "/api/companion-dial/studio"), "Breaking news");
+    assert_eq!(get(p, "/api/dial/push?dial=studio")["ok"], true);
+    assert_eq!(get(p, "/api/state")["spaces"][0]["look"], "breaking");
+    assert_eq!(get_text(p, "/api/companion-dial/studio"), "Breaking news · LIVE");
+    get(p, "/api/fire?space=flashcam1&look=off");
+    assert_eq!(get_text(p, "/api/dial?dial=b&step=1"), "FlashCam On");
+    get(p, "/api/fire?space=main&look=am");
     // RossTalk
     let mut s = TcpStream::connect(("127.0.0.1", p + 1)).unwrap();
     s.write_all(b"macro on KFSN-BREAKING\r\n").unwrap();
@@ -123,7 +134,7 @@ fn kfsn_server_tabs_companion_rosstalk_feed() {
     // the panel's files are served
     assert!(get_text(p, "/").contains("<html"));
     assert!(get_text(p, "/app.js").len() > 1000);
-    assert_eq!(http(p, "GET", "/../config/stations/kgo.json", None).0, 403);
+    assert_eq!(http(p, "GET", "/../stations/kgo/station.json", None).0, 403);
     sleep(300);
     assert!(std::path::Path::new(&dir).join("events.log").exists());
 }
@@ -201,4 +212,155 @@ fn rust_and_node_copies_pair_with_each_other() {
     sleep(600);
     assert_eq!(get(pb, "/api/state")["spaces"][0]["look"], "night");
     assert_eq!(get(pa, "/api/state")["spaces"][0]["look"], "night");
+}
+
+/// One HTTP request with extra headers; returns (status, body text).
+fn http_h(port: u16, method: &str, path: &str, body: Option<Value>, headers: &[(&str, &str)]) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let b = body.map(|v| v.to_string()).unwrap_or_default();
+    let extra: String = headers.iter().map(|(k, v)| format!("{}: {}\r\n", k, v)).collect();
+    write!(s, "{} {} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n{}content-length: {}\r\nconnection: close\r\n\r\n{}", method, path, extra, b.len(), b).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (code, out.split_once("\r\n\r\n").map(|x| x.1.to_string()).unwrap_or_default())
+}
+
+#[test]
+fn setup_and_look_editing_unlock_with_the_programmer_pin() {
+    let dir = tmpdir("prog");
+    let p = 18680;
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--programmer-pin=2468".into()]);
+    wait_up(p);
+    let who = get(p, "/api/setup/whoami");
+    assert_eq!((who["programmer"].clone(), who["pinSet"].clone(), who["timeoutMin"].as_f64()), (json!(false), json!(true), Some(30.0)));
+    assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "0000"}))).0, 403);
+    let (code, body) = http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "2468"})));
+    assert_eq!(code, 200, "{}", body);
+    let sess = serde_json::from_str::<Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+    let key = [("x-lx-programmer", sess.as_str())];
+    let def = json!({"def": {"groups": {"key": 50}}});
+    // operators: firing works, Setup, config and look editing don't
+    assert_eq!(post(p, "/api/spaces/main/fire", json!({"look": "am"}))["ok"], true);
+    assert_eq!(http(p, "GET", "/api/config", None).0, 403);
+    assert_eq!(http(p, "POST", "/api/spaces/main/looks/pt/save", Some(def.clone())).0, 403);
+    assert_eq!(http(p, "POST", "/api/spaces/main/preview", Some(def.clone())).0, 403);
+    assert_eq!(http(p, "GET", "/api/setup/main/rig", None).0, 403);
+    // the visualizer's patch stays open
+    assert_eq!(http(p, "GET", "/api/spaces/main/patch", None).0, 200);
+    // with the key
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "GET", "/api/setup/whoami", None, &key).1).unwrap()["programmer"], true);
+    assert_eq!(http_h(p, "GET", "/api/config", None, &key).0, 200);
+    let (code, body) = http_h(p, "POST", "/api/spaces/main/looks/pt/save", Some(def), &key);
+    assert_eq!(code, 200, "{}", body);
+    let rig: Value = serde_json::from_str(&http_h(p, "GET", "/api/setup/main/rig", None, &key).1).unwrap();
+    assert!(rig.get("readOnly").is_none(), "Setup edits run on this build");
+    assert!(rig["groups"]["key"]["u"].is_number());
+    assert!(rig["others"].is_array(), "the patch grid gets the other spaces' fixtures");
+    let r: Value = serde_json::from_str(&http_h(p, "POST", "/api/setup/main/addFixture", Some(json!({"channel": 900})), &key).1).unwrap();
+    assert_eq!(r["message"], "Pick a profile (mode)", "{}", r);
+    // edits made unlocked log as the programmer
+    // the log fills from the main loop, so give it a moment
+    let logged = |l: &Value| l.as_array().unwrap().iter().any(|e| e["type"] == "save" || e["by"] == "Programmer");
+    let mut log = get(p, "/api/log?n=20");
+    for _ in 0..40 { if logged(&log) { break; } sleep(50); log = get(p, "/api/log?n=20"); }
+    assert!(logged(&log), "{}", log);
+    // changing the PIN needs the current one
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "9", "pin": "1357"})), &key).1).unwrap()["ok"], false);
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "POST", "/api/setup/pin", Some(json!({"current": "2468", "pin": "1357"})), &key).1).unwrap()["ok"], true);
+    assert!(std::fs::read_to_string(format!("{}/rig.json", dir)).map(|s| s.contains("_access") && !s.contains("1357")).unwrap_or(false), "kept hashed in rig.json");
+    // LOCK ends the session
+    http_h(p, "POST", "/api/setup/lock", Some(json!({})), &key);
+    assert_eq!(http_h(p, "GET", "/api/config", None, &key).0, 403);
+    // wrong PINs: five, then a minute's wait (the change above counted one)
+    for _ in 0..4 { assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "0000"}))).0, 403); }
+    assert_eq!(http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "1357"}))).0, 429);
+    // the programmer's page
+    assert!(get_text(p, "/setup").contains("v2/setup.js"));
+    assert_eq!(http(p, "GET", "/setup/", None).0, 302);
+}
+
+#[test]
+fn first_setup_sets_the_programmer_pin() {
+    let dir = tmpdir("noprog");
+    let p = 18690;
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into()]);
+    wait_up(p);
+    let (code, body) = http(p, "GET", "/api/config", None);
+    assert_eq!(code, 403);
+    assert!(body.contains("Set a programmer PIN"), "{}", body);
+    assert_eq!(get(p, "/api/setup/whoami")["pinSet"], false);
+    assert_eq!(post(p, "/api/setup/pin", json!({"pin": "12"}))["ok"], false, "too short");
+    let r = post(p, "/api/setup/pin", json!({"pin": "8642"}));
+    assert_eq!(r["ok"], true, "{}", r);
+    let sess = r["session"].as_str().unwrap().to_string();
+    assert_eq!(http_h(p, "GET", "/api/config", None, &[("x-lx-programmer", sess.as_str())]).0, 200);
+    assert_eq!(get(p, "/api/setup/whoami")["pinSet"], true);
+    // once set, a second "first" PIN is refused
+    assert_eq!(http(p, "POST", "/api/setup/pin", Some(json!({"pin": "1111"}))).0, 403);
+}
+
+#[test]
+fn control_room_tsl_tally_companion_keys_status_and_trigger_log() {
+    let dir = tmpdir("ctlroom");
+    let p = 18700;
+    let _c = start(&["--station=kfsn".into(), format!("--port={}", p), format!("--rosstalk={}", p + 1), format!("--closures={}", p + 2), format!("--data={}", dir), "--no-sacn".into(), "--programmer-pin=2468".into()]);
+    wait_up(p);
+    let sess = serde_json::from_str::<Value>(&http(p, "POST", "/api/setup/unlock", Some(json!({"pin": "2468"}))).1).unwrap()["session"].as_str().unwrap().to_string();
+    let key = [("x-lx-programmer", sess.as_str())];
+    // a fake multiviewer listening for TSL 3.1 over UDP
+    let mv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    mv.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mv_port = mv.local_addr().unwrap().port();
+    assert_eq!(http(p, "POST", "/api/setup/tsl/flashcam1", Some(json!({"tsl": null}))).0, 403);
+    let tsl = json!({"tsl": {"protocol": "udp", "host": "127.0.0.1", "port": mv_port, "version": "3.1", "index": 6, "label": "CAM"}});
+    let (code, body) = http_h(p, "POST", "/api/setup/tsl/flashcam1", Some(tsl), &key);
+    assert_eq!(code, 200, "{}", body);
+    assert_eq!(serde_json::from_str::<Value>(&http_h(p, "GET", "/api/setup/tsl", None, &key).1).unwrap()["spaces"]["flashcam1"]["from"], "setup");
+    assert_eq!(get(p, "/api/fire?space=flashcam1&look=on")["ok"], true);
+    sleep(400);
+    let mut last = None;
+    let mut b = [0u8; 64];
+    while let Ok(n) = mv.recv(&mut b) { last = Some(b[..n].to_vec()); }
+    let last = last.expect("a TSL packet arrived");
+    assert_eq!(last[0], 0x86);
+    assert!(String::from_utf8_lossy(&last[2..]).starts_with("CAM: "), "{:?}", String::from_utf8_lossy(&last[2..]));
+    assert_eq!(last[1] & 2, 2, "live tally");
+    http_h(p, "POST", "/api/setup/tsl/flashcam1", Some(json!({"tsl": null})), &key);
+    // Companion: lit from what is live, whoever fired it
+    let vars = get(p, "/api/companion/vars");
+    assert_eq!(vars["flashcam1__on"], 1);
+    assert_eq!(vars["flashcam1_look"], "on");
+    assert_eq!(get_text(p, "/api/companion/tally?space=flashcam1&look=on"), "1");
+    assert_eq!(get_text(p, "/api/companion/tally?space=flashcam1&what=onair"), "0");
+    assert_eq!(http(p, "GET", "/api/companion/tally?space=nope&look=on", None).0, 400);
+    get(p, "/api/fire?space=flashcam1&look=off");
+    assert_eq!(get_text(p, "/api/companion/tally?space=flashcam1&look=on"), "0");
+    // status: no PIN, every universe with its priority and who sends it, the trigger log
+    let st = get(p, "/api/status");
+    assert_eq!((st["ok"].clone(), st["role"].clone()), (json!(true), json!("leader")));
+    let iu = st["spaces"].as_array().unwrap().iter().find(|x| x["id"] == "flashcam1").unwrap()["universes"][0].clone();
+    let u = st["universes"].as_array().unwrap().iter().find(|u| u["universe"] == iu).unwrap();
+    assert!(u["sending"]["priority"].as_i64().unwrap() >= 1);
+    assert_eq!(u["setting"]["priority"], u["sending"]["priority"]);
+    assert!(st["triggers"].as_array().unwrap().iter().any(|x| x["source"] == "companion" && x["did"].as_array().unwrap().iter().any(|d| d["text"].as_str().unwrap_or("").contains("FlashCam"))), "{}", st["triggers"]);
+    let t = get(p, "/api/triggers?n=1");
+    assert_eq!(t.as_array().unwrap().len(), 1);
+    assert_eq!(t[0]["input"], "Companion fire off (flashcam1)");
+    assert!(get_text(p, "/status").contains("<title>"));
+}
+
+/// tools/parity.js: the same requests to a Rust copy and a Node copy give the same answers, state, levels on the
+/// wire, patch, groups, palettes, priorities, tally settings, Companion keys and trigger log (skipped without node).
+#[test]
+fn rust_and_node_builds_answer_the_same() {
+    if Command::new("node").arg("--version").output().is_err() { eprintln!("node not installed: skipped"); return; }
+    for (station, port) in [("kgo", 18920), ("kfsn", 18940)] {
+        let out = Command::new("node").args(["tools/parity.js", &format!("--station={}", station), &format!("--port={}", port), &format!("--rust={}", BIN)])
+            .current_dir(root()).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{}: {}", station, text);
+        assert!(text.contains("checks the same in both builds"), "{}", text);
+    }
 }

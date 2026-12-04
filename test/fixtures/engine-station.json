@@ -282,7 +282,7 @@
       "chases": {
         "_about": "PLACEHOLDER chases for big sports hits until the Eos show file is read. A step names only the groups it changes; every other group keeps the look that was up before. fade and hold are seconds. A chase runs for runSec and then fades back (returnFadeSec) to the look underneath, unless loop is true, when it runs until stopped.",
         "bigwin": {
-          "label": "Big win",
+          "label": "Sports FX",
           "runSec": 20,
           "loop": false,
           "returnFadeSec": 2,

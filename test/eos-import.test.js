@@ -70,7 +70,7 @@ const map = {
   hits: { team: { label: 'Team', kind: 'palettes', effect: '9', base: '1/1', runSec: 10 } },
 };
 
-test('buildSpace makes a valid KGOLX space, a hit and a report', () => {
+test('buildSpace makes a valid space, a hit and a report', () => {
   const { space, report } = buildSpace(mini, map, { id: 'main', name: 'Studio', kind: 'show', priority: 150 });
   assert.deepEqual(Object.keys(space.universes), ['1', '2', '3', '4']);
   assert.deepEqual(space.groups.keys, { u: 2, ch: '1-3,5-7', eos: 1, label: 'Keys' });
@@ -92,11 +92,11 @@ const REAL = process.env.KGO_SHOW || '';
 test('the real KGO show imports into the KGO station file the same way it was written', { skip: !(REAL && fs.existsSync(REAL)) && 'set KGO_SHOW to the KGO show export to run this' }, () => {
   const show = parseShow(fs.readFileSync(REAL, 'utf8'));
   assert.equal(show.title, 'KGO Studio 022024');
-  const kgoMap = JSON.parse(fs.readFileSync(path.join(ROOT, 'config/eos/kgo.map.json'), 'utf8'));
-  kgoMap._path = 'config/eos/kgo.map.json';
-  const station = JSON.parse(fs.readFileSync(path.join(ROOT, 'config/stations/kgo.json'), 'utf8'));
+  const kgoMap = JSON.parse(fs.readFileSync(path.join(ROOT, 'stations/kgo/eos.map.json'), 'utf8'));
+  kgoMap._path = 'eos.map.json';
+  const station = JSON.parse(fs.readFileSync(path.join(ROOT, 'stations/kgo/station.json'), 'utf8'));
   const { space } = buildSpace(show, kgoMap, station.spaces[0]);
-  assert.deepEqual(space.looks, station.spaces[0].looks, 'rerun the importer: config/stations/kgo.json is out of date');
+  assert.deepEqual(space.looks, station.spaces[0].looks, 'rerun the importer: stations/kgo/station.json is out of date');
   assert.deepEqual(space.chases, station.spaces[0].chases);
   assert.equal(space.groups.ad_keys.u, 2);
 });

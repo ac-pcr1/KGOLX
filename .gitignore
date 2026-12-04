@@ -7,3 +7,5 @@ config/eos/*.report.md
 *.esf
 *.esf3d
 !test/fixtures/*.asc
+stations/*/data/
+stations/*/eos.report.md

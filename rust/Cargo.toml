@@ -1,17 +1,17 @@
 [package]
-name = "kgolx"
+name = "studio-lx"
 version = "0.3.0"
 edition = "2021"
 rust-version = "1.75"
-description = "KGOLX studio lighting controller (Rust build): same config, HTTP/WebSocket API and director panel as the Node prototype"
+description = "Studio lighting controller (Rust build): same config, HTTP/WebSocket API and director panel as the Node prototype"
 publish = false
 
 [lib]
-name = "kgolx"
+name = "studio_lx"
 path = "src/lib.rs"
 
 [[bin]]
-name = "kgolx"
+name = "studio-lx"
 path = "src/main.rs"
 
 [dependencies]

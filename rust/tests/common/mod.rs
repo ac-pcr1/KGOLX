@@ -1,12 +1,12 @@
 #![allow(dead_code)]
-use kgolx::config::{from_value, Config};
-use kgolx::engine::{Engine, Opts};
+use studio_lx::config::{from_value, Config};
+use studio_lx::engine::{Engine, Opts};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub fn station(id: &str) -> Value {
-    let p = format!("{}/../config/stations/{}.json", env!("CARGO_MANIFEST_DIR"), id);
+    let p = format!("{}/../stations/{}/station.json", env!("CARGO_MANIFEST_DIR"), id);
     serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
 }
 /// The engine and peer tests run on a fixed copy of the KGO file from before the Eos import, so the

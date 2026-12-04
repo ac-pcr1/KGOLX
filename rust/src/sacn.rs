@@ -193,8 +193,8 @@ mod tests {
         let cid = new_cid();
         let mut data = [0u8; 512];
         data[0] = 255; data[511] = 7;
-        let p = parse_packet(&build_packet(&cid, "KFSNLX-A", 150, 9, 3, &data, false)).unwrap();
-        assert_eq!((p.source_name.as_str(), p.priority, p.sequence, p.universe, p.terminated), ("KFSNLX-A", 150, 9, 3, false));
+        let p = parse_packet(&build_packet(&cid, "WXYZ LX-A", 150, 9, 3, &data, false)).unwrap();
+        assert_eq!((p.source_name.as_str(), p.priority, p.sequence, p.universe, p.terminated), ("WXYZ LX-A", 150, 9, 3, false));
         assert_eq!((p.data[0], p.data[511], p.data.len()), (255, 7, 512));
         assert_eq!(multicast_address(258), Ipv4Addr::new(239, 255, 1, 2));
         assert!(parse_packet(&build_packet(&cid, "x", 100, 0, 1, &data, true)).unwrap().terminated);
